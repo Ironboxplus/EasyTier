@@ -16,7 +16,10 @@ import {
   LEFT_OUT_LOSSY_FIRST_HOP,
   LEFT_OUT_LOSSY_PATH,
   LEFT_OUT_POLICY,
+  LEFT_OUT_PROBE_TIMEOUTS,
+  LEFT_OUT_SLOW_PATH,
   LEFT_OUT_UNACKED,
+  FAILING_PATH_SRTT_MICROS,
   type Candidate,
   type SelectionParams,
   type Tier,
@@ -79,8 +82,10 @@ function leftOutState(reason: string, userPolicy: string | undefined): PathState
   switch (reason) {
     case LEFT_OUT_POLICY: return userPolicy === 'exclude' ? 'excluded' : 'paused'
     case LEFT_OUT_LOSSY_PATH:
-    case LEFT_OUT_LOSSY_FIRST_HOP: return 'lossy'
-    case LEFT_OUT_UNACKED: return 'silent'
+    case LEFT_OUT_LOSSY_FIRST_HOP:
+    case LEFT_OUT_SLOW_PATH: return 'lossy'
+    case LEFT_OUT_UNACKED:
+    case LEFT_OUT_PROBE_TIMEOUTS: return 'silent'
     default: return 'standby'
   }
 }
@@ -101,6 +106,11 @@ function candidateOf(peerId: number | string, p: MpPathStatus): Candidate {
     firstHopLoss: p.first_hop_loss ?? null,
     unacked: p.not_selected_reason === LEFT_OUT_UNACKED,
     lossyPath: p.not_selected_reason === LEFT_OUT_LOSSY_PATH,
+    standbyHealth: p.not_selected_reason === LEFT_OUT_SLOW_PATH || (!p.selected && micros(p.srtt_micros) > FAILING_PATH_SRTT_MICROS)
+      ? 1
+      : p.not_selected_reason === LEFT_OUT_PROBE_TIMEOUTS
+        ? 2
+        : 0,
     policy: action ? { action: action as 'pin', prefer_weight: 2 } : null,
   }
 }

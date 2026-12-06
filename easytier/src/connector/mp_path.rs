@@ -335,6 +335,31 @@ pub(crate) struct PathCandidate {
     /// Whether what is sent on the path still gets acknowledged (see
     /// `record_acks`).
     acks: AckProgress,
+    /// TQUIC's smoothed and latest RTT at the last control tick, and whether
+    /// it saw [`FAILING_PATH_PTO_COUNT`] probe timeouts in a row within the
+    /// last [`ACK_TRUST`] (see `record_rtt`, `standby_health`).
+    srtt_micros: u64,
+    latest_rtt_micros: u64,
+    probe_timeouts_at: Option<Instant>,
+    probe_timeouts: bool,
+}
+
+/// XQUIC's lines for its lowest path class (`xqc_path_get_perf_class`,
+/// `xqc_multipath.c`; defaults `rtt_us_thr_high` and `pto_cnt_thr`,
+/// `xqc_conn.c`): a smoothed RTT over 2 s, or two probe timeouts in a row.
+const FAILING_PATH_SRTT_MICROS: u64 = 2_000_000;
+const FAILING_PATH_PTO_COUNT: u64 = 2;
+
+/// How a path that is not carrying the session's data looks by its own
+/// round trips (`PathCandidate::standby_health`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StandbyHealth {
+    Normal,
+    /// Its smoothed or latest RTT is over [`FAILING_PATH_SRTT_MICROS`].
+    Slow,
+    /// [`FAILING_PATH_PTO_COUNT`] probe timeouts in a row within the last
+    /// [`ACK_TRUST`]: its PINGs go unanswered, or are answered late.
+    ProbeTimeouts,
 }
 
 /// TQUIC's cumulative (data packets sent, bytes acked) of a path at the last
@@ -348,10 +373,22 @@ struct AckProgress {
     unacked: bool,
 }
 
+/// How long a path is trusted to carry what we send after the peer last
+/// acknowledged something on it: Tailscale's `trustUDPAddrDuration`
+/// (`wgengine/magicsock/magicsock.go`, 6.5 s), after which a UDP path that
+/// got no pong is no longer used alone. ET's acknowledgements of its own
+/// packets play the pong.
+pub(crate) const ACK_TRUST: Duration = Duration::from_millis(6_500);
+
 /// ET: how long bytes sent on a path may go without any acknowledgement
 /// before the path counts as unacked: three probe timeouts, at least 1 s,
 /// the probe timeout estimated as `last_path_grace` in `tunnel/mpquic.rs`
-/// does (`srtt + 4 * rttvar` with `rttvar = srtt / 2`).
+/// does (`srtt + 4 * rttvar` with `rttvar = srtt / 2`), and at most
+/// [`ACK_TRUST`]. The limit grows with the path's own srtt, and a path that
+/// is failing has the largest one: incident 2026-12-06, a relay path whose
+/// srtt had reached 2.4 s took the session's data for 18 s with nothing
+/// coming back (a 22 s limit, the srtt still growing). Tailscale stops
+/// trusting a path 6.5 s after its last pong, whatever its latency.
 ///
 /// QUIC restarts a path's probe timer on every ack-eliciting packet it
 /// sends (RFC 9002 §6.2.1), so a path that keeps carrying a steady trickle
@@ -363,7 +400,9 @@ struct AckProgress {
 /// (`mptcp_pm_chk_stale`, net/mptcp/pm.c), then sends on the others.
 fn unacked_limit(srtt_micros: u64) -> Duration {
     let pto = srtt_micros.saturating_mul(3);
-    Duration::from_micros(pto.saturating_mul(3)).max(Duration::from_secs(1))
+    Duration::from_micros(pto.saturating_mul(3))
+        .max(Duration::from_secs(1))
+        .min(ACK_TRUST)
 }
 
 /// Loss above which a path is kept out of the selection while a path with
@@ -546,6 +585,29 @@ impl PathCandidate {
     pub(crate) fn is_unacked(&self) -> bool {
         self.acks.unacked
     }
+
+    /// Whether the path falls in XQUIC's lowest class by its smoothed RTT or
+    /// its probe timeouts in a row. Only meaningful for a path that is not
+    /// carrying the session's data: one that is looks slow by its own queue
+    /// (why the selection ranks by the windowed minimum RTT, see
+    /// `PathMeasurements::propagation_rtt_micros`), while a standby path
+    /// carries only PINGs, so its round trips say what the path does now. A
+    /// path without an RTT sample yet is normal.
+    ///
+    /// ET: XQUIC compares the smoothed RTT; the latest sample counts too. A
+    /// standby path gets a heartbeat every 5 s, and its smoothed RTT takes a
+    /// dozen samples, a minute, to follow a path that turned slow (1/8 per
+    /// sample, RFC 9002 Section 5.3); Tailscale ranks a path by the latency of
+    /// its latest pong.
+    pub(crate) fn standby_health(&self) -> StandbyHealth {
+        if self.srtt_micros.max(self.latest_rtt_micros) > FAILING_PATH_SRTT_MICROS {
+            StandbyHealth::Slow
+        } else if self.probe_timeouts {
+            StandbyHealth::ProbeTimeouts
+        } else {
+            StandbyHealth::Normal
+        }
+    }
 }
 
 #[derive(Default)]
@@ -576,7 +638,40 @@ impl MpCandidateTable {
                 data_packets: (0, false),
                 received: None,
                 acks: AckProgress::default(),
+                srtt_micros: 0,
+                latest_rtt_micros: 0,
+                probe_timeouts_at: None,
+                probe_timeouts: false,
             }),
+        }
+    }
+
+    /// Feeds TQUIC's smoothed RTT and probe timeouts in a row of a path (see
+    /// `PathCandidate::standby_health`), once a control tick.
+    ///
+    /// ET: TQUIC clears the probe timeouts at the next acknowledgement, and a
+    /// slow path's late acknowledgement comes after every heartbeat's
+    /// timeouts: sampled once a tick, its count went between 0 and 2 and its
+    /// class with it. Two in a row stay counted for [`ACK_TRUST`] after they
+    /// were last seen, Tailscale's window for a path that got no pong; a
+    /// heartbeat every 5 s that keeps timing out keeps it so.
+    pub(crate) fn record_rtt(
+        &mut self,
+        key: &PathKey,
+        srtt_micros: u64,
+        latest_rtt_micros: u64,
+        pto_count: u64,
+        now: Instant,
+    ) {
+        if let Some(candidate) = self.entries.get_mut(key) {
+            candidate.srtt_micros = srtt_micros;
+            candidate.latest_rtt_micros = latest_rtt_micros;
+            if pto_count >= FAILING_PATH_PTO_COUNT {
+                candidate.probe_timeouts_at = Some(now);
+            }
+            candidate.probe_timeouts = candidate
+                .probe_timeouts_at
+                .is_some_and(|at| now.saturating_duration_since(at) < ACK_TRUST);
         }
     }
 

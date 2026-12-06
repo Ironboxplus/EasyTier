@@ -743,7 +743,7 @@ export interface MpPathStatus {
   /** EasyTier ping loss of a relay path's physical first hop. */
   first_hop_loss?: number | null
   backed_off?: boolean
-  /** not-established | policy | lossy-path | lossy-first-hop | unacked, or empty. */
+  /** not-established | policy | lossy-path | lossy-first-hop | unacked | slow-path | probe-timeouts, or empty. */
   not_selected_reason?: string
   /** primary | backup; empty for a path that is no selection candidate. */
   tier?: string
