@@ -1,1 +1,1 @@
-blackbox:s51_punch_other_carrier
+test blackbox:s51_punch_other_carrier blackbox:s50_slow_standby blackbox:s49_lossy_uplink blackbox:s45_tcp_punch_keepalive blackbox:s32_relay_then_punch blackbox:s46_sym_punch blackbox:s31_native_punch

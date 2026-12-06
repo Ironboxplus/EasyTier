@@ -1249,8 +1249,6 @@ fn selection_input(
     params: &SelectionParams,
     incumbents: &[PathKey],
 ) -> SelectionInput {
-    use super::mp_path::{FirstHopHealth, LossLevel, StandbyHealth};
-
     let mut input = SelectionInput::default();
     // (path, the worse of its own and its first hop's class, why it gives way)
     let mut selectable = Vec::new();
@@ -1283,38 +1281,8 @@ fn selection_input(
             params.unmeasured_rtt_micros,
         );
         path.rtt_bias_micros += prefer_bias_micros(path.rtt_micros, prefer_weight);
-        let first_hop = candidate
-            .spec
-            .relay_metadata
-            .and_then(|metadata| first_hop_loss.get(&metadata.egress_first_hop_peer_id))
-            .map_or(FirstHopHealth::Clean, |&loss| {
-                FirstHopHealth::from_loss(loss, FirstHopHealth::lossy_line(params.lossy_loss))
-            });
-        let (class, reason) = if first_hop == FirstHopHealth::Unreachable {
-            (SelectionClass::Unreachable, LEFT_OUT_LOSSY_FIRST_HOP)
-        } else if candidate.is_unacked() {
-            (SelectionClass::Unreachable, LEFT_OUT_UNACKED)
-        } else {
-            match candidate.loss_level(params.lossy_loss) {
-                LossLevel::VeryLossy => (SelectionClass::VeryLossy, LEFT_OUT_LOSSY_PATH),
-                LossLevel::Lossy => (SelectionClass::Lossy, LEFT_OUT_LOSSY_PATH),
-                LossLevel::Clean if first_hop == FirstHopHealth::Lossy => {
-                    (SelectionClass::Lossy, LEFT_OUT_LOSSY_FIRST_HOP)
-                }
-                LossLevel::Clean => (SelectionClass::Clean, LEFT_OUT_LOSSY_FIRST_HOP),
-            }
-        };
-        let (class, reason) = if class >= SelectionClass::VeryLossy || incumbents.contains(key) {
-            (class, reason)
-        } else {
-            match candidate.standby_health() {
-                StandbyHealth::Slow => (SelectionClass::VeryLossy, LEFT_OUT_SLOW_PATH),
-                StandbyHealth::ProbeTimeouts if class == SelectionClass::Clean => {
-                    (SelectionClass::VeryLossy, LEFT_OUT_PROBE_TIMEOUTS)
-                }
-                _ => (class, reason),
-            }
-        };
+        let (class, reason) =
+            path_class(candidate, first_hop_loss, params, incumbents.contains(key));
         selectable.push((path, class, reason));
     }
     let best_class = selectable.iter().map(|(_, class, _)| *class).min();
@@ -1326,6 +1294,50 @@ fn selection_input(
         }
     }
     input
+}
+
+/// One established path's class in the selection and the reason it gives way
+/// (see `selection_input`): its first hop, its acknowledgements, its own loss
+/// and, unless it is an incumbent, its round trips.
+fn path_class(
+    candidate: &super::mp_path::PathCandidate,
+    first_hop_loss: &HashMap<PeerId, f64>,
+    params: &SelectionParams,
+    incumbent: bool,
+) -> (SelectionClass, &'static str) {
+    use super::mp_path::{FirstHopHealth, LossLevel, StandbyHealth};
+
+    let first_hop = candidate
+        .spec
+        .relay_metadata
+        .and_then(|metadata| first_hop_loss.get(&metadata.egress_first_hop_peer_id))
+        .map_or(FirstHopHealth::Clean, |&loss| {
+            FirstHopHealth::from_loss(loss, FirstHopHealth::lossy_line(params.lossy_loss))
+        });
+    let (class, reason) = if first_hop == FirstHopHealth::Unreachable {
+        (SelectionClass::Unreachable, LEFT_OUT_LOSSY_FIRST_HOP)
+    } else if candidate.is_unacked() {
+        (SelectionClass::Unreachable, LEFT_OUT_UNACKED)
+    } else {
+        match candidate.loss_level(params.lossy_loss) {
+            LossLevel::VeryLossy => (SelectionClass::VeryLossy, LEFT_OUT_LOSSY_PATH),
+            LossLevel::Lossy => (SelectionClass::Lossy, LEFT_OUT_LOSSY_PATH),
+            LossLevel::Clean if first_hop == FirstHopHealth::Lossy => {
+                (SelectionClass::Lossy, LEFT_OUT_LOSSY_FIRST_HOP)
+            }
+            LossLevel::Clean => (SelectionClass::Clean, LEFT_OUT_LOSSY_FIRST_HOP),
+        }
+    };
+    if class >= SelectionClass::VeryLossy || incumbent {
+        return (class, reason);
+    }
+    match candidate.standby_health() {
+        StandbyHealth::Slow => (SelectionClass::VeryLossy, LEFT_OUT_SLOW_PATH),
+        StandbyHealth::ProbeTimeouts if class == SelectionClass::Clean => {
+            (SelectionClass::VeryLossy, LEFT_OUT_PROBE_TIMEOUTS)
+        }
+        _ => (class, reason),
+    }
 }
 
 /// MP_SQM_PLAN.md S2.4 rate negotiation (consume half): cap every target's
@@ -3986,12 +3998,37 @@ impl MpSessionManager {
                 ..PunchWanSummary::default()
             };
         };
+        let params = self.selection_params().await;
+        let incumbents = self
+            .optimization_snapshots
+            .get(&peer_id)
+            .map(|snapshot| snapshot.active_paths.clone())
+            .unwrap_or_default();
         let candidates = slot.lock().await;
         let mut summary = PunchWanSummary::default();
         // Whether to punch another path depends on the WANs that already have
         // a direct path to this peer over any carrier, not on this kind's alone:
         // a live UDP path already reaches the peer through that WAN.
-        for candidate in candidates.live_direct() {
+        //
+        // ET: only a path the selection holds clean covers its WAN for
+        // another carrier (`path_class`). Incident 2026-12-06 (MP_WORKLIST.md
+        // row 140): the laptop's UDP path lost half its uplink and was left
+        // out as lossy, yet it covered the laptop's one WAN, so FakeTCP never
+        // punched; a FakeTCP path through the same WAN turned out clean.
+        // Tailscale keeps trying to upgrade to a better path while it has one
+        // (`upgradeUDPDirectInterval`). A degraded path still covers its WAN
+        // for its own carrier: a second punch of the kind would most likely
+        // land on the same NAT behaviour and add a path like it.
+        for candidate in candidates.live_direct().filter(|candidate| {
+            candidate.spec.carrier_kind == carrier_kind
+                || path_class(
+                    candidate,
+                    &HashMap::new(),
+                    &params,
+                    incumbents.contains(&candidate.spec.key),
+                )
+                .0 == SelectionClass::Clean
+        }) {
             summary.live += 1;
             match candidate.measurements.observed_local_addr {
                 Some(addr) => {
