@@ -2871,6 +2871,7 @@ mod tests {
                 min_rtt_micros: 900,
                 windowed_min_rtt_micros: 950,
                 backed_off: true,
+                pto_count: 3,
                 srtt_micros: 1000,
                 sent_bytes: 100,
                 recv_bytes: 90,
