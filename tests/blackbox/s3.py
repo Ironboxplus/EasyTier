@@ -2697,6 +2697,66 @@ def s50_slow_standby(run, args):
         sh("tc", "qdisc", "del", "dev", "a2", "root", ns="s3a", check=False)
 
 
+def s51_punch_other_carrier(run, args):
+    """Incident 2026-12-06 (MP_WORKLIST.md row 140): the laptop's UDP path to .99 lost half its uplink and was
+    left out as lossy, yet it covered the laptop's one WAN, so FakeTCP never punched. Here the cores punch UDP
+    only; once the UDP path carries data, the uplink of the end that starts FakeTCP punches (the lower peer id,
+    `leave_initiating_to_peer`) loses half of its UDP, and only UDP (a prio band with netem behind a u32 protocol
+    filter). With FakeTCP then enabled on both ends, that end must punch FakeTCP and send on it."""
+    net, a, b = pair(run, "udp", flags_extra={"tcp_hole_punch_mode": "faketcp"},
+                     mp_extra={"kmax": 1, "data_plane": {"enabled": True}, "providers": ["udp-punch"]})
+    established(run, a, "udp")
+    ids = {"a": int(a.own_peer_id()), "b": int(b.own_peer_id())}
+    init, ns, dev, dst = (a, "s3a", "a1", B_VIP) if ids["a"] < ids["b"] else (b, "s3b", "b1", A_VIP)
+    run.evidence.update(peer_ids=ids, initiator=init.name)
+
+    def on(kind, s):
+        return next((pa for pa in paths_of(s) if is_validated(pa) and kind_is(pa, *kind)), None)
+
+    def summary(pa):
+        return pa and {k: pa.get(k) for k in ("carrier_kind", "selected", "recent_loss", "not_selected_reason",
+                                              "sent_bytes", "recv_bytes")}
+
+    run.wait_mp(init, lambda s: (on(("udp", "punch"), s) or {}).get("selected"), secs=120,
+                what="sending on a UDP punched path")
+    stop_ping, pings = threading.Event(), []
+
+    def ping_loop():
+        while not stop_ping.is_set():
+            try:
+                r = run.client(ns, "ping", dst, 10, 1000, 1000)
+                pings.append({"count": r["count"], "lost": r["lost"]})
+            except Exception as e:
+                pings.append({"error": str(e)[:200]})
+                time.sleep(1)
+
+    pinger = threading.Thread(target=ping_loop, daemon=True)
+    try:
+        sh("tc", "qdisc", "replace", "dev", dev, "root", "handle", "1:", "prio", ns=ns)
+        sh("tc", "qdisc", "add", "dev", dev, "parent", "1:3", "handle", "30:", "netem", "loss", "50%", ns=ns)
+        sh("tc", "filter", "add", "dev", dev, "parent", "1:0", "protocol", "ip", "prio", "1", "u32",
+           "match", "ip", "protocol", "17", "0xff", "flowid", "1:3", ns=ns)
+        pinger.start()
+        st = run.wait_mp(init, lambda s: float((on(("udp", "punch"), s) or {}).get("recent_loss") or 0) > 0.3,
+                         secs=90, what="the UDP path very lossy")
+        run.evidence["udp_before_faketcp"] = summary(on(("udp", "punch"), st))
+        for core in (a, b):
+            core.mp_set(providers=["udp-punch", "faketcp-punch"])
+        t0 = time.time()
+        st = run.wait_mp(init, lambda s: (on(("faketcp", "punch"), s) or {}).get("selected"), secs=180,
+                         what="a FakeTCP punched path carrying the data")
+        run.evidence["faketcp_after_s"] = round(time.time() - t0, 1)
+        run.evidence["paths"] = [summary(pa) for pa in paths_of(st)]
+        run.check("the lossy UDP path is left out", (on(("udp", "punch"), st) or {}).get("not_selected_reason")
+                  == "lossy-path", udp=summary(on(("udp", "punch"), st)))
+    finally:
+        stop_ping.set()
+        if pinger.is_alive():
+            pinger.join(timeout=30)
+        run.evidence["pings"] = pings
+        sh("tc", "qdisc", "del", "dev", dev, "root", ns=ns, check=False)
+
+
 SCENARIOS = {f.__name__: f for f in [
     s31_legacy, s31_native_punch, s31_cli_compat, s31_faketcp_numbers, s32_cc_matrix, s32_rate_limit, s32_brutal_loss, s32_sqm,
     s32_relay_then_punch, s32_relay_beside_punch, s32_multi_egress, s32_punch_rate,
@@ -2704,7 +2764,7 @@ SCENARIOS = {f.__name__: f for f in [
     s33_churn, s33_soak, s33_route_loop, s3x_vs_official, s3x_harsh, s34_hot_selection,
     s40_relay_failover_empty_peer, s41_recv_limit_liveness, s42_quic_tunnel_etq1, s43_proxy_flows,
     s44_flow_pinning, s45_tcp_punch_keepalive, s46_sym_punch, s47_mixed_fork_versions,
-    s48_stun_mismatch, s49_lossy_uplink, s50_slow_standby]}
+    s48_stun_mismatch, s49_lossy_uplink, s50_slow_standby, s51_punch_other_carrier]}
 
 
 def main():
