@@ -472,8 +472,6 @@ mp_rt:
     lossy-path: 本路径丢包多，已让给更好的路径
     lossy-first-hop: 第一跳丢包多或无响应，已让给更好的路径
     unacked: 发出的数据一直没有被确认，已让给更好的路径
-    slow-path: 本路径往返时间超过 2 秒，已让给更好的路径
-    probe-timeouts: 发出的探测包连续超时没有回应，已让给更好的路径
   send_rate: 发送速率
   autorate_estimate: Autorate 带宽估计
   autorate_estimate_help: '这块网卡上行可用带宽的估计，按 cake-autorate 的规则调整：最近 6 次时延中有 3 次比基线高出 30 ms 以上（低速时再加上一个包的发送时长），就判定在排队，不管负载高低都降速，排队越重降得越多；降速后要攒够 3 次新的排队才再降。负载超过估计值的 75% 且没有排队时上调。其余情况慢慢回到起始值（Brutal 速率，或 50 Mbps）。Brutal 按它发送。'

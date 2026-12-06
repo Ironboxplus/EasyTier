@@ -2629,14 +2629,14 @@ def s49_lossy_uplink(run, args):
 def s50_slow_standby(run, args):
     """Incident 2026-12-06 (MP_WORKLIST.md row 138): the path the laptop sent on crossed the network's 3 %
     loss line under an upload, and the only path left clean was one that had carried nothing: no loss sample,
-    a smoothed RTT of 2.4 s. All traffic moved there and the upload stalled for 18 s. Here a1 loses 5 % of
-    A's uplink and every round trip on a2 takes 2.2 s (netem on A's a2 egress from the start, so its first
-    RTT sample is already slow). At lossy_percent 3, A must keep sending on a1, lossy but working, through a
-    TCP upload, and the a2 path must be left out as slow-path (XQUIC's lowest class: srtt over 2 s)."""
+    a smoothed RTT of 2.4 s. All traffic moved there and the upload stalled for 18 s. Here both direct paths
+    come up healthy (a path 2.2 s away does not finish TQUIC's PMTU validation), then every round trip on a2
+    takes 2.2 s (netem on A's a2 egress) and a1 loses 5 % of A's uplink. At lossy_percent 3, A must keep
+    sending on a1, lossy but working, through a TCP upload, and the a2 path must be left out as slow-path
+    (XQUIC's lowest class by RTT, judged by the latest sample of a heartbeat)."""
     def setup(net):
         sh("tc", "qdisc", "replace", "dev", "ra1", "root", "netem", "delay", "5ms", ns="s3ra")
         sh("tc", "qdisc", "replace", "dev", "ra2", "root", "netem", "delay", "10ms", ns="s3ra")
-        sh("tc", "qdisc", "replace", "dev", "a2", "root", "netem", "delay", "2200ms", ns="s3a")
 
     net, a, b = pair(run, "direct", nics=2, net_setup=setup,
                      mp_extra={"kmax": 1, "data_plane": {"enabled": True}, "providers": ["udp-direct"],
@@ -2658,6 +2658,10 @@ def s50_slow_standby(run, args):
     run.wait_mp(a, lambda s: on("a1", s) is not None and on("a2", s) is not None and sending_nics(s) == {"a1"},
                 secs=180, what="direct paths on a1 and a2, A sending on a1")
     try:
+        # a2 turns slow; two heartbeats (5 s each) and their late answers before the upload.
+        sh("tc", "qdisc", "replace", "dev", "a2", "root", "netem", "delay", "2200ms", ns="s3a")
+        time.sleep(13)
+        run.evidence["a2_before_upload"] = summary(on("a2", a.stats()))
         sh("tc", "qdisc", "replace", "dev", "a1", "root", "netem", "loss", "5%", ns="s3a")
         upload = {}
 

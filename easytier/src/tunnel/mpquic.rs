@@ -229,55 +229,6 @@ fn paths_to_keep_alive(
         .collect()
 }
 
-/// How often a path on standby gets a PING from this end, whatever arrives
-/// on it: iroh's `HEARTBEAT_INTERVAL` (`iroh/src/socket.rs`, 5 s), the
-/// per-path keep-alive iroh sets on every path, backups included.
-///
-/// ET: noq restarts that keep-alive timer on every packet received on the
-/// path as well (`reset_keep_alive` in `on_packet_authenticated`), as
-/// [`paths_to_keep_alive`] does. A path that keeps receiving can still lose
-/// everything this end sends (incident 2026-12-06: the laptop's direct path
-/// to .99 lost half its uplink and none of its downlink), and only an
-/// acknowledged PING of our own measures our direction: the RTT and probe
-/// timeouts the selection judges a standby path by
-/// (`mp_session::selection_input`), and whether it is unacked.
-const STANDBY_HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
-
-/// The standby paths whose heartbeat PING is due: never PINGed by this end,
-/// or not for `interval`.
-fn standby_heartbeats_due(
-    standby: &[(SocketAddr, SocketAddr)],
-    last_ping: &HashMap<(SocketAddr, SocketAddr), Instant>,
-    interval: std::time::Duration,
-    now: Instant,
-) -> Vec<(SocketAddr, SocketAddr)> {
-    standby
-        .iter()
-        .filter(|spec| {
-            last_ping
-                .get(*spec)
-                .is_none_or(|at| now.saturating_duration_since(*at) >= interval)
-        })
-        .copied()
-        .collect()
-}
-
-/// PING the standby paths whose heartbeat is due; `last_ping` is kept to the
-/// paths in `standby`. A PING is a control frame: a standby path sends it.
-fn heartbeat_standby_paths(
-    conn: &mut tquic::Connection,
-    standby: &[(SocketAddr, SocketAddr)],
-    last_ping: &mut HashMap<(SocketAddr, SocketAddr), Instant>,
-    now: Instant,
-) {
-    last_ping.retain(|spec, _| standby.contains(spec));
-    for spec in standby_heartbeats_due(standby, last_ping, STANDBY_HEARTBEAT_INTERVAL, now) {
-        let (local, remote) = spec;
-        let _ = conn.ping(Some(tquic::FourTuple { local, remote }));
-        last_ping.insert(spec, now);
-    }
-}
-
 /// PING the paths [`paths_to_keep_alive`] picks; `last_ping` is when this end
 /// last sent each path a keep-alive PING, kept to the paths in `path_specs`.
 fn keepalive_idle_paths(
@@ -1221,9 +1172,6 @@ pub(crate) struct MpPathTelemetry {
     /// so TQUIC's scheduler passes it over and hands its in-flight data to the
     /// other paths.
     pub(crate) backed_off: bool,
-    /// `tquic::PathStats::pto_count`: the probe timeouts in a row, cleared by
-    /// an acknowledgement (`Recovery::on_ack_received`).
-    pub(crate) pto_count: u64,
     pub(crate) srtt_micros: u64,
     pub(crate) sent_bytes: u64,
     pub(crate) recv_bytes: u64,
@@ -1296,7 +1244,6 @@ pub(crate) fn path_telemetry_from_stats(
         min_rtt_micros: stats.min_rtt,
         windowed_min_rtt_micros: stats.windowed_min_rtt,
         backed_off: stats.pto_count >= tquic::PATH_BACKOFF_PTO_COUNT as u64,
-        pto_count: stats.pto_count,
         srtt_micros: stats.srtt,
         sent_bytes: stats.sent_bytes,
         recv_bytes: stats.recv_bytes,
@@ -1908,10 +1855,6 @@ async fn drive(cfg: DriverCfg) -> anyhow::Result<()> {
     // they are next due; also checked at the end of each loop turn.
     let mut loss_probe_paths: Vec<(SocketAddr, SocketAddr)> = Vec::new();
     let mut loss_probe_next = Instant::now();
-    // The paths the last `SetPathTargets` put on standby, and when this end
-    // last sent each a heartbeat PING (`heartbeat_standby_paths`).
-    let mut standby_paths: Vec<(SocketAddr, SocketAddr)> = Vec::new();
-    let mut heartbeat_last_ping = HashMap::new();
     // The last path failed and QUIC keeps the connection: it waits for a
     // replacement until this deadline, then closes with NO_VIABLE_PATH. The
     // failed paths are abandoned once a replacement has validated.
@@ -2214,11 +2157,6 @@ async fn drive(cfg: DriverCfg) -> anyhow::Result<()> {
                                 .filter(|target| target.probe_loss)
                                 .map(|target| (target.local_addr, target.remote_addr))
                                 .collect();
-                            standby_paths = targets
-                                .iter()
-                                .filter(|target| target.standby)
-                                .map(|target| (target.local_addr, target.remote_addr))
-                                .collect();
                             targets
                                 .iter()
                                 .try_for_each(|target| {
@@ -2512,7 +2450,6 @@ async fn drive(cfg: DriverCfg) -> anyhow::Result<()> {
                 && let Some(conn) = endpoint.conn_get_mut(ci)
             {
                 keepalive_idle_paths(conn, &path_specs, &mut keepalive_last_ping, Instant::now());
-                heartbeat_standby_paths(conn, &standby_paths, &mut heartbeat_last_ping, Instant::now());
             }
         }
 
@@ -4140,7 +4077,6 @@ mod tests {
             min_rtt_micros: 18_000,
             windowed_min_rtt_micros: 19_000,
             backed_off: false,
-            pto_count: 0,
             srtt_micros: 20_000,
             sent_bytes: 10_000,
             recv_bytes: 9_000,
@@ -4348,25 +4284,6 @@ mod tests {
             keep_alive_due(&paths),
             vec![spec(1)]
         );
-    }
-
-    /// Incident 2026-12-06: the keep-alive skips a path that hears the peer,
-    /// and the laptop's paths to .99 kept hearing it while half of what the
-    /// laptop sent was lost. A standby path gets a heartbeat PING of ours
-    /// every 5 s (iroh's per-path keep-alive) whatever arrives on it, and at
-    /// once when it has had none.
-    #[test]
-    fn a_standby_path_gets_a_heartbeat_whatever_arrives_on_it() {
-        let now = Instant::now();
-        let standby = [spec(1), spec(2)];
-        // Path 1 heard the peer a moment ago: the keep-alive skips it.
-        assert!(keep_alive_due(&[(spec(1), validated(100))]).is_empty());
-        let due = |ago_ms: u64| {
-            let last_ping = HashMap::from([(spec(1), now - std::time::Duration::from_millis(ago_ms))]);
-            standby_heartbeats_due(&standby, &last_ping, STANDBY_HEARTBEAT_INTERVAL, now)
-        };
-        assert_eq!(due(4_900), vec![spec(2)], "path 2 never had one; path 1 had one 4.9 s ago");
-        assert_eq!(due(5_000), vec![spec(1), spec(2)]);
     }
 
     /// A path that sent nothing for the interval but heard the peer a second
