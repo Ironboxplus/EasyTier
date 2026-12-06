@@ -162,6 +162,10 @@ export const LEFT_OUT_POLICY = 'policy'
 export const LEFT_OUT_LOSSY_PATH = 'lossy-path'
 export const LEFT_OUT_LOSSY_FIRST_HOP = 'lossy-first-hop'
 export const LEFT_OUT_UNACKED = 'unacked'
+export const LEFT_OUT_SLOW_PATH = 'slow-path'
+export const LEFT_OUT_PROBE_TIMEOUTS = 'probe-timeouts'
+/** `mp_path::FAILING_PATH_SRTT_MICROS` (XQUIC's `rtt_us_thr_high`). */
+export const FAILING_PATH_SRTT_MICROS = 2_000_000
 
 /** EasyTier ping loss at which a first hop counts as unreachable. */
 const UNREACHABLE_FIRST_HOP_LOSS = 1
@@ -186,6 +190,12 @@ export interface Candidate {
   unacked: boolean
   /** The core left the path out as `lossy-path`: its own loss is on a lossy level under the saved line. */
   lossyPath: boolean
+  /**
+   * `PathCandidate::standby_health` of a path the core is not sending on:
+   * 0 normal, 1 smoothed RTT over 2 s (`slow-path`), 2 probe timeouts in a row
+   * (`probe-timeouts`). Either ranks it with the very lossy paths. Absent: 0.
+   */
+  standbyHealth?: 0 | 1 | 2
   policy: Pick<MpPathPolicy, 'action' | 'prefer_weight'> | null
 }
 
@@ -260,6 +270,7 @@ export function selectionInput(candidates: Candidate[], params: SelectionParams,
     else if (c.unacked) [cls, reason] = [3, LEFT_OUT_UNACKED]
     else if (level > 0) [cls, reason] = [level, LEFT_OUT_LOSSY_PATH]
     else [cls, reason] = [firstHop, LEFT_OUT_LOSSY_FIRST_HOP]
+    if (cls < 2 && c.standbyHealth) [cls, reason] = [2, c.standbyHealth === 2 ? LEFT_OUT_PROBE_TIMEOUTS : LEFT_OUT_SLOW_PATH]
     selectable.push({ path, cls, reason })
   }
   const bestClass = selectable.length ? Math.min(...selectable.map(s => s.cls)) : null

@@ -335,6 +335,28 @@ pub(crate) struct PathCandidate {
     /// Whether what is sent on the path still gets acknowledged (see
     /// `record_acks`).
     acks: AckProgress,
+    /// TQUIC's smoothed RTT and probe timeouts in a row at the last control
+    /// tick (see `record_rtt`, `standby_health`).
+    srtt_micros: u64,
+    pto_count: u64,
+}
+
+/// XQUIC's lines for its lowest path class (`xqc_path_get_perf_class`,
+/// `xqc_multipath.c`; defaults `rtt_us_thr_high` and `pto_cnt_thr`,
+/// `xqc_conn.c`): a smoothed RTT over 2 s, or two probe timeouts in a row.
+const FAILING_PATH_SRTT_MICROS: u64 = 2_000_000;
+const FAILING_PATH_PTO_COUNT: u64 = 2;
+
+/// How a path that is not carrying the session's data looks by its own
+/// round trips (`PathCandidate::standby_health`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StandbyHealth {
+    Normal,
+    /// Its smoothed RTT is over [`FAILING_PATH_SRTT_MICROS`].
+    Slow,
+    /// [`FAILING_PATH_PTO_COUNT`] probe timeouts in a row: its PINGs go
+    /// unanswered.
+    ProbeTimeouts,
 }
 
 /// TQUIC's cumulative (data packets sent, bytes acked) of a path at the last
@@ -348,10 +370,22 @@ struct AckProgress {
     unacked: bool,
 }
 
+/// How long a path is trusted to carry what we send after the peer last
+/// acknowledged something on it: Tailscale's `trustUDPAddrDuration`
+/// (`wgengine/magicsock/magicsock.go`, 6.5 s), after which a UDP path that
+/// got no pong is no longer used alone. ET's acknowledgements of its own
+/// packets play the pong.
+pub(crate) const ACK_TRUST: Duration = Duration::from_millis(6_500);
+
 /// ET: how long bytes sent on a path may go without any acknowledgement
 /// before the path counts as unacked: three probe timeouts, at least 1 s,
 /// the probe timeout estimated as `last_path_grace` in `tunnel/mpquic.rs`
-/// does (`srtt + 4 * rttvar` with `rttvar = srtt / 2`).
+/// does (`srtt + 4 * rttvar` with `rttvar = srtt / 2`), and at most
+/// [`ACK_TRUST`]. The limit grows with the path's own srtt, and a path that
+/// is failing has the largest one: incident 2026-12-06, a relay path whose
+/// srtt had reached 2.4 s took the session's data for 18 s with nothing
+/// coming back (a 22 s limit, the srtt still growing). Tailscale stops
+/// trusting a path 6.5 s after its last pong, whatever its latency.
 ///
 /// QUIC restarts a path's probe timer on every ack-eliciting packet it
 /// sends (RFC 9002 §6.2.1), so a path that keeps carrying a steady trickle
@@ -363,7 +397,9 @@ struct AckProgress {
 /// (`mptcp_pm_chk_stale`, net/mptcp/pm.c), then sends on the others.
 fn unacked_limit(srtt_micros: u64) -> Duration {
     let pto = srtt_micros.saturating_mul(3);
-    Duration::from_micros(pto.saturating_mul(3)).max(Duration::from_secs(1))
+    Duration::from_micros(pto.saturating_mul(3))
+        .max(Duration::from_secs(1))
+        .min(ACK_TRUST)
 }
 
 /// Loss above which a path is kept out of the selection while a path with
@@ -546,6 +582,23 @@ impl PathCandidate {
     pub(crate) fn is_unacked(&self) -> bool {
         self.acks.unacked
     }
+
+    /// Whether the path falls in XQUIC's lowest class by its smoothed RTT or
+    /// its probe timeouts in a row. Only meaningful for a path that is not
+    /// carrying the session's data: one that is looks slow by its own queue
+    /// (why the selection ranks by the windowed minimum RTT, see
+    /// `PathMeasurements::propagation_rtt_micros`), while a standby path
+    /// carries only PINGs, so its round trips say what the path does now. A
+    /// path without an RTT sample yet is normal.
+    pub(crate) fn standby_health(&self) -> StandbyHealth {
+        if self.pto_count >= FAILING_PATH_PTO_COUNT {
+            StandbyHealth::ProbeTimeouts
+        } else if self.srtt_micros > FAILING_PATH_SRTT_MICROS {
+            StandbyHealth::Slow
+        } else {
+            StandbyHealth::Normal
+        }
+    }
 }
 
 #[derive(Default)]
@@ -576,7 +629,18 @@ impl MpCandidateTable {
                 data_packets: (0, false),
                 received: None,
                 acks: AckProgress::default(),
+                srtt_micros: 0,
+                pto_count: 0,
             }),
+        }
+    }
+
+    /// Feeds TQUIC's smoothed RTT and probe timeouts in a row of a path (see
+    /// `PathCandidate::standby_health`).
+    pub(crate) fn record_rtt(&mut self, key: &PathKey, srtt_micros: u64, pto_count: u64) {
+        if let Some(candidate) = self.entries.get_mut(key) {
+            candidate.srtt_micros = srtt_micros;
+            candidate.pto_count = pto_count;
         }
     }
 

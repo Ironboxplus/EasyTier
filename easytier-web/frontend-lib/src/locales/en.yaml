@@ -471,6 +471,8 @@ mp_rt:
     lossy-path: This path loses a lot; a better path is used
     lossy-first-hop: The first hop loses pings or does not answer; a better path is used
     unacked: Data sent on this path gets no acknowledgement; a better path is used
+    slow-path: This path's round trip is over 2 s; a better path is used
+    probe-timeouts: Probes sent on this path keep timing out unanswered; a better path is used
   send_rate: Send rate
   autorate_estimate: Autorate bandwidth estimate
   autorate_estimate_help: 'Estimated usable uplink bandwidth of this NIC, adjusted by the cake-autorate rules: when 3 of the last 6 delay samples are more than 30 ms above the baseline (plus one packet''s transmission time at low rates), a queue is building and the estimate is cut whatever the load, by more the longer the queue; after a cut, 3 new delayed samples are needed before the next one. A load above 75% of the estimate without a queue raises it. Otherwise it slowly returns to its start value (the Brutal rate, or 50 Mbps). Brutal sends at it.'
