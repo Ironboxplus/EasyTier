@@ -930,7 +930,6 @@ fn record_path_telemetry(
     );
     candidates.record_received(key, path.recv_bytes);
     candidates.record_acks(key, path.sent_data_packets, path.acked_bytes, path.srtt_micros, now);
-    candidates.record_rtt(key, path.srtt_micros, path.pto_count);
 }
 
 async fn path_telemetry_with_deadline<F>(
@@ -1165,8 +1164,6 @@ pub(crate) const LEFT_OUT_POLICY: &str = "policy";
 pub(crate) const LEFT_OUT_LOSSY_PATH: &str = "lossy-path";
 pub(crate) const LEFT_OUT_LOSSY_FIRST_HOP: &str = "lossy-first-hop";
 pub(crate) const LEFT_OUT_UNACKED: &str = "unacked";
-pub(crate) const LEFT_OUT_SLOW_PATH: &str = "slow-path";
-pub(crate) const LEFT_OUT_PROBE_TIMEOUTS: &str = "probe-timeouts";
 
 /// How a path ranks in `selection_input`, best first (the derive order): a
 /// worse class gives way only to a better one.
@@ -1222,28 +1219,13 @@ struct SelectionInput {
 /// as unreachable too, the way Linux MPTCP stops using a stale subflow while
 /// another one is not: TQUIC alone keeps sending on it (see
 /// `mp_path::unacked_limit`).
-///
-/// ET: a path that is not one of `incumbents` (the paths the last selection
-/// sent on) is also judged by its own round trips, by XQUIC's lines for its
-/// lowest class (`xqc_path_get_perf_class`): a smoothed RTT over 2 s, or two
-/// probe timeouts in a row, ranks it with the very lossy paths
-/// (`PathCandidate::standby_health`). Without it, a path with no loss sample
-/// counted as clean whatever its round trips: incident 2026-12-06, a relay
-/// whose smoothed RTT stood at 2.4 s (ranked by its 130 ms windowed minimum)
-/// took the data from a relay that lost 5%, and nothing came back for 18 s.
-/// An incumbent is left to its loss and acknowledgements: its round trips
-/// carry its own queue. XQUIC's middle class by RTT (over min(500 ms, 3x
-/// the smallest smoothed RTT)) is not taken: it would rank a clean 20 ms
-/// path with a direct 5 ms one that loses 10%, which is what the loss levels
-/// above exist to tell apart (RESEARCH-20261120-path-loss.md section 8).
 fn selection_input(
     candidates: &MpCandidateTable,
     path_policies: &[MpPathPolicy],
     first_hop_loss: &HashMap<PeerId, f64>,
     params: &SelectionParams,
-    incumbents: &[PathKey],
 ) -> SelectionInput {
-    use super::mp_path::{FirstHopHealth, LossLevel, StandbyHealth};
+    use super::mp_path::{FirstHopHealth, LossLevel};
 
     let mut input = SelectionInput::default();
     // (path, the worse of its own and its first hop's class, why it gives way)
@@ -1296,17 +1278,6 @@ fn selection_input(
                     (SelectionClass::Lossy, LEFT_OUT_LOSSY_FIRST_HOP)
                 }
                 LossLevel::Clean => (SelectionClass::Clean, LEFT_OUT_LOSSY_FIRST_HOP),
-            }
-        };
-        let (class, reason) = if class >= SelectionClass::VeryLossy || incumbents.contains(key) {
-            (class, reason)
-        } else {
-            match candidate.standby_health() {
-                StandbyHealth::Normal => (class, reason),
-                StandbyHealth::Slow => (SelectionClass::VeryLossy, LEFT_OUT_SLOW_PATH),
-                StandbyHealth::ProbeTimeouts => {
-                    (SelectionClass::VeryLossy, LEFT_OUT_PROBE_TIMEOUTS)
-                }
             }
         };
         selectable.push((path, class, reason));
@@ -3428,18 +3399,18 @@ impl MpSessionManager {
                 if let Some(slot) = self.candidates.get(&peer_id).map(|entry| entry.clone()) {
                     match slot.try_lock() {
                         Ok(candidates) => {
-                            let incumbents = optimization
-                                .as_ref()
-                                .map(|snapshot| snapshot.active_paths.clone())
-                                .unwrap_or_default();
                             let selection = selection_input(
                                 &candidates,
                                 path_policies,
                                 &first_hop_loss,
                                 &selection_params,
-                                &incumbents,
                             );
-                            let sending = incumbents.iter().copied().collect::<HashSet<_>>();
+                            let sending = optimization
+                                .as_ref()
+                                .map(|snapshot| {
+                                    snapshot.active_paths.iter().copied().collect::<HashSet<_>>()
+                                })
+                                .unwrap_or_default();
                             // The set's worst path is the one a challenger has
                             // to beat by the switching threshold.
                             let worst_sending = selection
@@ -3791,6 +3762,12 @@ impl MpSessionManager {
         let params = self.selection_params().await;
         let (candidate_count, input, incumbents) = {
             let candidates = candidate_slot.lock().await;
+            let input = selection_input(
+                &candidates,
+                path_policies,
+                &self.first_hop_loss_snapshot(),
+                &params,
+            );
             // The incumbents are what the last selection chose, not every
             // path that is `AVAILABLE`: a path that has just been validated is
             // `AVAILABLE` too, and must not count as an incumbent.
@@ -3799,13 +3776,6 @@ impl MpSessionManager {
                 .get(&peer_id)
                 .map(|snapshot| snapshot.active_paths.clone())
                 .unwrap_or_default();
-            let input = selection_input(
-                &candidates,
-                path_policies,
-                &self.first_hop_loss_snapshot(),
-                &params,
-                &incumbents,
-            );
             (candidates.len(), input, incumbents)
         };
         let selected = select_paths(&input.paths, &incumbents, kmax, &input.pinned, &params);
@@ -6047,12 +6017,12 @@ mod tests {
         candidates.get_mut(&h1_key).unwrap().measurements.propagation_rtt_micros = 20_000;
         candidates.get_mut(&h2_key).unwrap().measurements.propagation_rtt_micros = 60_000;
 
-        let input = selection_input(&candidates, &[], &HashMap::new(), &SelectionParams::default(), &[]);
+        let input = selection_input(&candidates, &[], &HashMap::new(), &SelectionParams::default());
         assert_eq!(select_paths(&input.paths, &[], 1, &input.pinned, &SelectionParams::default()), vec![h1_key]);
 
         // H1 hard-failed (first hop gone).
         candidates.mark_dead(&h1_key);
-        let input = selection_input(&candidates, &[], &HashMap::new(), &SelectionParams::default(), &[]);
+        let input = selection_input(&candidates, &[], &HashMap::new(), &SelectionParams::default());
         assert_eq!(
             input.paths.iter().map(|path| path.key).collect::<Vec<_>>(),
             vec![h2_key],
@@ -6430,7 +6400,7 @@ mod tests {
             ..Default::default()
         }));
         let keys = |candidates: &MpCandidateTable, params: &SelectionParams| {
-            let mut keys = input_keys(&selection_input(candidates, &[], &HashMap::new(), params, &[]));
+            let mut keys = input_keys(&selection_input(candidates, &[], &HashMap::new(), params));
             keys.sort_by_key(|key| key.remote_addr);
             keys
         };
@@ -6450,7 +6420,7 @@ mod tests {
     #[test]
     fn an_excluded_clean_path_does_not_keep_a_lossy_one_out() {
         let (candidates, lossy, clean) = lossy_and_clean_paths();
-        let input = |policies: &[MpPathPolicy]| input_keys(&selection_input(&candidates, policies, &HashMap::new(), &SelectionParams::default(), &[]));
+        let input = |policies: &[MpPathPolicy]| input_keys(&selection_input(&candidates, policies, &HashMap::new(), &SelectionParams::default()));
         assert_eq!(input(&[]), vec![clean]);
         let clean_only = |action: &str| crate::proto::common::MpPathPolicy {
             match_remote_endpoint: "127.0.0.1:40934".to_string(),
@@ -6476,7 +6446,7 @@ mod tests {
         candidates.record_acks(&clean, 40_000, 9_000, 20_000, at(1_600));
         assert!(candidates.get(&clean).unwrap().is_unacked());
 
-        let input = selection_input(&candidates, &[], &HashMap::new(), &SelectionParams::default(), &[]);
+        let input = selection_input(&candidates, &[], &HashMap::new(), &SelectionParams::default());
         assert_eq!(input_keys(&input), vec![lossy]);
         assert_eq!(input.left_out.get(&clean), Some(&LEFT_OUT_UNACKED));
 
@@ -6485,7 +6455,7 @@ mod tests {
             ..wildcard_policy("exclude")
         };
         assert_eq!(
-            input_keys(&selection_input(&candidates, &[lossy_out], &HashMap::new(), &SelectionParams::default(), &[])),
+            input_keys(&selection_input(&candidates, &[lossy_out], &HashMap::new(), &SelectionParams::default())),
             vec![clean],
             "the only path left keeps carrying data"
         );
@@ -6493,7 +6463,7 @@ mod tests {
         candidates.record_acks(&clean, 41_000, 9_500, 20_000, at(1_700));
         assert!(!candidates.get(&clean).unwrap().is_unacked());
         assert_eq!(
-            input_keys(&selection_input(&candidates, &[], &HashMap::new(), &SelectionParams::default(), &[])),
+            input_keys(&selection_input(&candidates, &[], &HashMap::new(), &SelectionParams::default())),
             vec![clean]
         );
     }
@@ -6627,7 +6597,7 @@ mod tests {
             spec.local_resource = local;
             spec.egress_resource = Some(nic.clone());
         }
-        assert_eq!(input_keys(&selection_input(&candidates, &[], &HashMap::new(), &SelectionParams::default(), &[])), vec![clean]);
+        assert_eq!(input_keys(&selection_input(&candidates, &[], &HashMap::new(), &SelectionParams::default())), vec![clean]);
         for key in [lossy, clean] {
             assert_eq!(
                 budgeted_path(&key, candidates.get(&key).unwrap()).resources,
@@ -6641,7 +6611,7 @@ mod tests {
             match_remote_endpoint: clean.remote_addr.to_string(),
             ..wildcard_policy("pause")
         };
-        let input = selection_input(&candidates, &[pause_clean.clone()], &HashMap::new(), &SelectionParams::default(), &[]);
+        let input = selection_input(&candidates, &[pause_clean.clone()], &HashMap::new(), &SelectionParams::default());
         let selected = select_paths(&input.paths, &[], 1, &input.pinned, &SelectionParams::default());
         assert_eq!(selected, vec![lossy]);
         let budgets = [ResourceCapacity {
@@ -6685,7 +6655,7 @@ mod tests {
     fn a_relay_path_over_a_first_hop_losing_pings_gives_way() {
         let (candidates, near, far) = two_relay_paths();
         let chosen = |loss: &[(PeerId, f64)], policies: &[MpPathPolicy]| {
-            let input = selection_input(&candidates, policies, &loss.iter().copied().collect(), &SelectionParams::default(), &[]);
+            let input = selection_input(&candidates, policies, &loss.iter().copied().collect(), &SelectionParams::default());
             select_paths(&input.paths, &[], 1, &input.pinned, &SelectionParams::default())
         };
         // Without first-hop loss the lower RTT wins (the old behaviour).
@@ -6715,7 +6685,7 @@ mod tests {
     fn a_path_left_out_for_its_first_hop_says_so() {
         let (mut candidates, near, far) = two_relay_paths();
         let loss = HashMap::from([(11, 1.0)]);
-        let input = selection_input(&candidates, &[], &loss, &SelectionParams::default(), &[]);
+        let input = selection_input(&candidates, &[], &loss, &SelectionParams::default());
         assert_eq!(input.left_out.get(&near), Some(&LEFT_OUT_LOSSY_FIRST_HOP));
         assert!(!input.left_out.contains_key(&far));
 
@@ -6727,7 +6697,7 @@ mod tests {
             0,
             crate::connector::mp_path::LOSSY_PATH_LOSS,
         );
-        let input = selection_input(&candidates, &[], &HashMap::from([(11, 0.3)]), &SelectionParams::default(), &[]);
+        let input = selection_input(&candidates, &[], &HashMap::from([(11, 0.3)]), &SelectionParams::default());
         assert_eq!(input.left_out.get(&near), Some(&LEFT_OUT_LOSSY_PATH));
     }
 
@@ -6790,7 +6760,7 @@ mod tests {
         incumbents: &[PathKey],
         params: &SelectionParams,
     ) -> Vec<PathKey> {
-        let input = selection_input(candidates, &[], &HashMap::new(), params, incumbents);
+        let input = selection_input(candidates, &[], &HashMap::new(), params);
         select_paths(&input.paths, incumbents, 1, &input.pinned, params)
     }
 
@@ -6819,7 +6789,7 @@ mod tests {
             vec![other],
             "a path that only acknowledges must stay out"
         );
-        let input = selection_input(&candidates, &[], &HashMap::new(), &params, &[]);
+        let input = selection_input(&candidates, &[], &HashMap::new(), &params);
         assert_eq!(input.left_out.get(&direct), Some(&LEFT_OUT_LOSSY_PATH));
         let loss = candidates.get(&direct).unwrap().recent_loss.unwrap();
         assert!((loss - 0.103).abs() < 1e-9, "no data packet, no sample: {loss}");
@@ -6870,63 +6840,6 @@ mod tests {
         );
     }
 
-    /// The same paths by reason: a standby path over 2 s says `slow-path`,
-    /// one whose PINGs time out twice in a row `probe-timeouts`, and a
-    /// standby path with ordinary round trips still takes over from a lossy
-    /// incumbent (loss levels as before).
-    #[test]
-    fn standby_paths_are_judged_by_their_round_trips() {
-        let params = lossy_percent(3);
-        let (mut candidates, keys) = established_paths(42121, 4);
-        let (working, slow, timing_out, clean) = (keys[0], keys[1], keys[2], keys[3]);
-        feed_counters(&mut candidates, &working, &counters(45, 1_000, 50, 0), &params);
-        let pings = |srtt: u64, pto_count: u64| tquic::PathStats {
-            windowed_min_rtt: 30_000,
-            srtt,
-            pto_count,
-            sent_data_count: 30,
-            acked_bytes: 30 * 30,
-            ..Default::default()
-        };
-        feed_counters(&mut candidates, &slow, &pings(2_100_000, 0), &params);
-        feed_counters(&mut candidates, &timing_out, &pings(40_000, 2), &params);
-        feed_counters(&mut candidates, &clean, &pings(90_000, 1), &params);
-
-        let input = selection_input(&candidates, &[], &HashMap::new(), &params, &[working]);
-        assert_eq!(input.left_out.get(&slow), Some(&LEFT_OUT_SLOW_PATH));
-        assert_eq!(input.left_out.get(&timing_out), Some(&LEFT_OUT_PROBE_TIMEOUTS));
-        assert_eq!(
-            selected_one(&candidates, &[working], &params),
-            vec![clean],
-            "a clean standby path with ordinary round trips still replaces a lossy one"
-        );
-    }
-
-    /// The incumbent is not judged by its round trips: loaded with the
-    /// session's own traffic, its smoothed RTT carries its own queue. Its
-    /// loss and acknowledgements still decide.
-    #[test]
-    fn the_incumbent_is_not_judged_by_its_own_round_trips() {
-        let params = SelectionParams::default();
-        let (mut candidates, keys) = established_paths(42131, 2);
-        let (loaded, other) = (keys[0], keys[1]);
-        let loaded_stats = tquic::PathStats {
-            windowed_min_rtt: 20_000,
-            srtt: 2_500_000,
-            pto_count: 2,
-            sent_data_count: 1_000,
-            acked_bytes: 1_000 * 1_200,
-            ..Default::default()
-        };
-        feed_counters(&mut candidates, &loaded, &loaded_stats, &params);
-        feed_counters(&mut candidates, &other, &counters(60, 1_000, 0, 0), &params);
-        assert_eq!(selected_one(&candidates, &[loaded], &params), vec![loaded]);
-        // Not the incumbent: the same round trips leave it out.
-        let input = selection_input(&candidates, &[], &HashMap::new(), &params, &[other]);
-        assert_eq!(input.left_out.get(&loaded), Some(&LEFT_OUT_PROBE_TIMEOUTS));
-        assert_eq!(selected_one(&candidates, &[other], &params), vec![other]);
-    }
-
     fn lossy_percent(percent: u32) -> SelectionParams {
         SelectionParams::from_config(Some(&crate::proto::common::MpSelectionConfig {
             lossy_percent: percent,
@@ -6957,7 +6870,7 @@ mod tests {
             vec![steady],
             "a very lossy path gives way to a lossy one"
         );
-        let input = selection_input(&candidates, &[], &HashMap::new(), &params, &[]);
+        let input = selection_input(&candidates, &[], &HashMap::new(), &params);
         assert_eq!(input.left_out.get(&spiky), Some(&LEFT_OUT_LOSSY_PATH));
     }
 
@@ -7035,7 +6948,7 @@ mod tests {
         feed_counters(&mut candidates, &light, &counters(20, 1_000, 120, 0), &params);
         feed_counters(&mut candidates, &heavy, &counters(5, 1_000, 350, 0), &params);
         assert_eq!(selected_one(&candidates, &[], &params), vec![light], "35% gives way to 12%");
-        let input = selection_input(&candidates, &[], &HashMap::new(), &params, &[]);
+        let input = selection_input(&candidates, &[], &HashMap::new(), &params);
         assert_eq!(input.left_out.get(&heavy), Some(&LEFT_OUT_LOSSY_PATH));
 
         let (mut candidates, keys) = established_paths(42081, 2);
@@ -7074,7 +6987,7 @@ mod tests {
             vec![other],
             "one good sample does not bring it back"
         );
-        let input = selection_input(&candidates, &[], &HashMap::new(), &params, &[]);
+        let input = selection_input(&candidates, &[], &HashMap::new(), &params);
         assert_eq!(input.left_out.get(&lossy), Some(&LEFT_OUT_LOSSY_PATH));
     }
 
@@ -7125,7 +7038,7 @@ mod tests {
     fn a_first_hop_is_judged_against_a_line_of_at_least_ten_percent() {
         let (candidates, near, far) = two_relay_paths();
         let chosen = |loss: &[(PeerId, f64)], params: &SelectionParams| {
-            let input = selection_input(&candidates, &[], &loss.iter().copied().collect(), params, &[]);
+            let input = selection_input(&candidates, &[], &loss.iter().copied().collect(), params);
             select_paths(&input.paths, &[], 1, &input.pinned, params)
         };
         assert_eq!(chosen(&[(11, 0.05)], &lossy_percent(3)), vec![near], "5% first-hop loss is clean at 3%");
@@ -7163,7 +7076,7 @@ mod tests {
             ..wildcard_policy("exclude")
         }];
         let probed = |candidates: &MpCandidateTable| {
-            let input = selection_input(candidates, &policies, &HashMap::new(), &params, &[]);
+            let input = selection_input(candidates, &policies, &HashMap::new(), &params);
             let selected = select_paths(&input.paths, &[], 1, &input.pinned, &params);
             assert_eq!(selected, vec![clean]);
             let mut targets = build_path_targets(candidates, &selected, false, &[], &policies);
@@ -7208,7 +7121,6 @@ mod tests {
             min_rtt_micros: 15_000,
             windowed_min_rtt_micros: 20_000,
             backed_off: false,
-            pto_count: 0,
             srtt_micros: 500_000,
             sent_bytes: 1_000,
             recv_bytes: 1_000,
@@ -7227,7 +7139,7 @@ mod tests {
 
         let (mut candidates, _lossy, clean) = lossy_and_clean_paths();
         candidates.get_mut(&clean).unwrap().measurements = measured;
-        let input = selection_input(&candidates, &[], &HashMap::new(), &SelectionParams::default(), &[]);
+        let input = selection_input(&candidates, &[], &HashMap::new(), &SelectionParams::default());
         let path = input.paths.iter().find(|path| path.key == clean).unwrap();
         assert_eq!(path.rtt_micros, 20_000);
     }
@@ -7242,7 +7154,7 @@ mod tests {
         let candidate = candidates.get_mut(&keys[0]).unwrap();
         candidate.measurements = PathMeasurements::default();
         assert!(candidate.state.is_established());
-        let input = selection_input(&candidates, &[], &HashMap::new(), &SelectionParams::default(), &[]);
+        let input = selection_input(&candidates, &[], &HashMap::new(), &SelectionParams::default());
         assert_eq!(input_keys(&input), vec![keys[0]]);
         assert_eq!(
             input.paths[0].rtt_micros,
@@ -7372,7 +7284,7 @@ mod tests {
         let (mut candidates, keys) = established_paths(40971, 2);
         candidates.get_mut(&keys[0]).unwrap().measurements.propagation_rtt_micros = 10_000;
         candidates.get_mut(&keys[1]).unwrap().measurements.propagation_rtt_micros = 50_000;
-        let input = selection_input(&candidates, &[], &HashMap::new(), &SelectionParams::default(), &[]);
+        let input = selection_input(&candidates, &[], &HashMap::new(), &SelectionParams::default());
         let selected = select_paths(&input.paths, &[], 1, &input.pinned, &SelectionParams::default());
         assert_eq!(selected, vec![keys[0]]);
 
@@ -7381,7 +7293,7 @@ mod tests {
             ..wildcard_policy("pause")
         };
         let policies = [pause_first];
-        let input = selection_input(&candidates, &policies, &HashMap::new(), &SelectionParams::default(), &[]);
+        let input = selection_input(&candidates, &policies, &HashMap::new(), &SelectionParams::default());
         let selected = select_paths(&input.paths, &selected, 1, &input.pinned, &SelectionParams::default());
         assert_eq!(selected, vec![keys[1]]);
 

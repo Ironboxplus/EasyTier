@@ -412,8 +412,7 @@ message MpPathStatus {
   // The path's probe timeouts keep firing, so it is passed over for data.
   bool backed_off = 35;
   // Why the path is not a selection candidate: not-established | policy |
-  // lossy-path | lossy-first-hop | unacked | slow-path | probe-timeouts, or
-  // empty.
+  // lossy-path | lossy-first-hop, or empty.
   string not_selected_reason = 36;
   // Where the path stands in the selection (worklist 103). Empty / 0 for a
   // path that is not a selection candidate.

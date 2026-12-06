@@ -2626,6 +2626,73 @@ def s49_lossy_uplink(run, args):
         sh("tc", "qdisc", "del", "dev", "a1", "root", ns="s3a", check=False)
 
 
+def s50_slow_standby(run, args):
+    """Incident 2026-12-06 (MP_WORKLIST.md row 138): the path the laptop sent on crossed the network's 3 %
+    loss line under an upload, and the only path left clean was one that had carried nothing: no loss sample,
+    a smoothed RTT of 2.4 s. All traffic moved there and the upload stalled for 18 s. Here a1 loses 5 % of
+    A's uplink and every round trip on a2 takes 2.2 s (netem on A's a2 egress from the start, so its first
+    RTT sample is already slow). At lossy_percent 3, A must keep sending on a1, lossy but working, through a
+    TCP upload, and the a2 path must be left out as slow-path (XQUIC's lowest class: srtt over 2 s)."""
+    def setup(net):
+        sh("tc", "qdisc", "replace", "dev", "ra1", "root", "netem", "delay", "5ms", ns="s3ra")
+        sh("tc", "qdisc", "replace", "dev", "ra2", "root", "netem", "delay", "10ms", ns="s3ra")
+        sh("tc", "qdisc", "replace", "dev", "a2", "root", "netem", "delay", "2200ms", ns="s3a")
+
+    net, a, b = pair(run, "direct", nics=2, net_setup=setup,
+                     mp_extra={"kmax": 1, "data_plane": {"enabled": True}, "providers": ["udp-direct"],
+                               "selection": {"lossy_percent": 3}})
+    run.wait_ping("s3a", B_VIP)
+
+    def addr(pa):
+        return (pa.get("path") or {}).get("local_addr"), (pa.get("path") or {}).get("remote_addr")
+
+    def on(nic, s):
+        return next((pa for pa in paths_of(s) if pa.get("egress_device") == nic and is_validated(pa)
+                     and kind_is(pa, "udp", "direct")), None)
+
+    def summary(pa):
+        return pa and {"nic": pa.get("egress_device"), "addr": addr(pa),
+                       **{k: pa.get(k) for k in ("selected", "recent_loss", "srtt_micros", "not_selected_reason",
+                                                 "sent_bytes", "recv_bytes")}}
+
+    run.wait_mp(a, lambda s: on("a1", s) is not None and on("a2", s) is not None and sending_nics(s) == {"a1"},
+                secs=180, what="direct paths on a1 and a2, A sending on a1")
+    try:
+        sh("tc", "qdisc", "replace", "dev", "a1", "root", "netem", "loss", "5%", ns="s3a")
+        upload = {}
+
+        def send():
+            try:
+                upload.update(run.client("s3a", "tcp", B_VIP, "s20", timeout=240))
+            except Exception as e:
+                upload["error"] = str(e)[:300]
+
+        sender = threading.Thread(target=send, daemon=True)
+        sender.start()
+        samples, paths = [], []
+        while sender.is_alive() and len(samples) < 60:
+            s = a.stats()
+            samples.append(sorted(sending_nics(s)))
+            paths.append([summary(on(nic, s)) for nic in ("a1", "a2")])
+            time.sleep(1)
+        sender.join(timeout=240)
+        run.evidence.update(sending_nics=samples, paths=paths, upload={k: upload.get(k) for k in
+                                                                       ("sent", "recv", "secs", "bps", "error")})
+        s = a.stats()
+        a1, a2 = on("a1", s), on("a2", s)
+        run.check("a1 lost more than the 3 % line (else this run says nothing)",
+                  a1 is not None and float(a1.get("recent_loss") or 0) > 0.03, a1=summary(a1))
+        run.check("A never sent on the 2.2 s path a2 during the upload", all("a2" not in n for n in samples),
+                  first_on_a2_s=[i for i, n in enumerate(samples) if "a2" in n][:1])
+        run.check("the a2 path is left out as slow-path", a2 is not None and a2.get("not_selected_reason") == "slow-path",
+                  a2=summary(a2))
+        run.check("the upload went through", not upload.get("error") and float(upload.get("bps") or 0) > 2e6,
+                  upload=run.evidence["upload"])
+    finally:
+        sh("tc", "qdisc", "del", "dev", "a1", "root", ns="s3a", check=False)
+        sh("tc", "qdisc", "del", "dev", "a2", "root", ns="s3a", check=False)
+
+
 SCENARIOS = {f.__name__: f for f in [
     s31_legacy, s31_native_punch, s31_cli_compat, s31_faketcp_numbers, s32_cc_matrix, s32_rate_limit, s32_brutal_loss, s32_sqm,
     s32_relay_then_punch, s32_relay_beside_punch, s32_multi_egress, s32_punch_rate,
@@ -2633,7 +2700,7 @@ SCENARIOS = {f.__name__: f for f in [
     s33_churn, s33_soak, s33_route_loop, s3x_vs_official, s3x_harsh, s34_hot_selection,
     s40_relay_failover_empty_peer, s41_recv_limit_liveness, s42_quic_tunnel_etq1, s43_proxy_flows,
     s44_flow_pinning, s45_tcp_punch_keepalive, s46_sym_punch, s47_mixed_fork_versions,
-    s48_stun_mismatch, s49_lossy_uplink]}
+    s48_stun_mismatch, s49_lossy_uplink, s50_slow_standby]}
 
 
 def main():

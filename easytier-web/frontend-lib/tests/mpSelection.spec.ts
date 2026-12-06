@@ -4,8 +4,6 @@ import {
   LEFT_OUT_LOSSY_FIRST_HOP,
   LEFT_OUT_LOSSY_PATH,
   LEFT_OUT_POLICY,
-  LEFT_OUT_PROBE_TIMEOUTS,
-  LEFT_OUT_SLOW_PATH,
   LEFT_OUT_UNACKED,
   newSelectorPath,
   preferBiasMicros,
@@ -88,17 +86,6 @@ describe('selectionInput', () => {
   })
   const keys = (candidates: Candidate[], p = params, savedLossyLoss?: number) =>
     selectionInput(candidates, p, savedLossyLoss).paths.map(x => x.key)
-
-  it('ranks a standby path the core judged slow or timing out with the very lossy ones', () => {
-    // Incident 2026-12-06: no loss sample, smoothed RTT 2.4 s; the lossy path keeps the data.
-    const lossy = cand(1, { recentLoss: 0.05 })
-    const input = selectionInput([lossy, cand(2, { standbyHealth: 1 }), cand(3, { standbyHealth: 2 })], selectionParams({ lossy_percent: 3 }))
-    expect(input.paths.map(p => p.key)).toEqual(['1'])
-    expect(input.leftOut.get('2')).toBe(LEFT_OUT_SLOW_PATH)
-    expect(input.leftOut.get('3')).toBe(LEFT_OUT_PROBE_TIMEOUTS)
-    // A very lossy path keeps its own reason.
-    expect(selectionInput([cand(1), cand(2, { recentLoss: 0.4, standbyHealth: 1 })], params).leftOut.get('2')).toBe(LEFT_OUT_LOSSY_PATH)
-  })
 
   it('keeps a lossy path out while a clean one is selectable', () => {
     const input = selectionInput([cand(1, { recentLoss: 0.4 }), cand(2)], params)
