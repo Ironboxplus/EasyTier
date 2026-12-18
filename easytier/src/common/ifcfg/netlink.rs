@@ -280,9 +280,9 @@ impl NetlinkIfConfiger {
                         .or_else(|| route.source().copied());
                     let table_id = route.table_id().ok().filter(|&t| t != 0);
                     let output_ifindex = route.oif().ok_or_else(|| {
-                        Error::RouteError(Some(format!(
+                        Error::from(anyhow::anyhow!(
                             "RTM_GETROUTE returned no output interface for {target}"
-                        )))
+                        ))
                     })?;
                     return Ok(NativeRouteLookup {
                         output_ifindex,

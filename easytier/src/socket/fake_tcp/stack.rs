@@ -845,8 +845,8 @@ mod tests {
 
     fn peer_packet(socket: &Socket, seq: u32, ack: u32, payload: &[u8]) -> Bytes {
         build_tcp_packet(
-            MacAddr([0; 6]),
-            MacAddr([0; 6]),
+            MacAddr::from_bytes(&[0; 6]),
+            MacAddr::from_bytes(&[0; 6]),
             socket.remote_addr,
             socket.local_addr,
             seq,
@@ -858,8 +858,8 @@ mod tests {
 
     fn kernel_ack(socket: &Socket, receive_next: u32) -> Bytes {
         build_tcp_packet(
-            MacAddr([0; 6]),
-            MacAddr([0; 6]),
+            MacAddr::from_bytes(&[0; 6]),
+            MacAddr::from_bytes(&[0; 6]),
             socket.local_addr,
             socket.remote_addr,
             99,
