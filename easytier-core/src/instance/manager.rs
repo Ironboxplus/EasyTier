@@ -517,9 +517,27 @@ where
     }
 
     #[cfg(feature = "web-client")]
+    pub async fn network_info_result(
+        &self,
+        instance_id: Uuid,
+    ) -> anyhow::Result<Option<NetworkInstanceRunningInfo>> {
+        let Some(instance) = self.get(instance_id) else {
+            return Ok(None);
+        };
+        network_instance_running_info(instance.as_ref())
+            .await
+            .map(Some)
+    }
+
+    #[cfg(feature = "web-client")]
     pub async fn network_info(&self, instance_id: Uuid) -> Option<NetworkInstanceRunningInfo> {
-        let instance = self.get(instance_id)?;
-        network_instance_running_info(instance.as_ref()).await.ok()
+        match self.network_info_result(instance_id).await {
+            Ok(info) => info,
+            Err(error) => {
+                tracing::warn!(%instance_id, ?error, "failed to read network info for instance");
+                None
+            }
+        }
     }
 
     #[cfg(feature = "web-client")]
@@ -528,10 +546,23 @@ where
     ) -> anyhow::Result<std::collections::BTreeMap<Uuid, NetworkInstanceRunningInfo>> {
         let mut result = std::collections::BTreeMap::new();
         for instance in self.list() {
-            result.insert(
-                instance.instance_id(),
-                network_instance_running_info(instance.as_ref()).await?,
-            );
+            let id = instance.instance_id();
+            let info = match network_instance_running_info(instance.as_ref()).await {
+                Ok(info) => info,
+                Err(error) => {
+                    tracing::warn!(instance_id = %id, ?error, "failed to collect network info; emitting error snapshot");
+                    NetworkInstanceRunningInfo {
+                        running: !matches!(
+                            instance.state(),
+                            crate::instance::CoreInstanceState::Created
+                                | crate::instance::CoreInstanceState::Stopped
+                        ),
+                        error_msg: Some(error.to_string()),
+                        ..Default::default()
+                    }
+                }
+            };
+            result.insert(id, info);
         }
         Ok(result)
     }
@@ -540,10 +571,16 @@ where
     pub fn collect_network_infos_sync(
         &self,
     ) -> anyhow::Result<std::collections::BTreeMap<Uuid, NetworkInstanceRunningInfo>> {
-        self.runtime_handle
+        let handle = self
+            .runtime_handle
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("InstanceManager runtime handle is unavailable"))?
-            .block_on(self.collect_network_infos())
+            .clone();
+        if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::task::block_in_place(|| handle.block_on(self.collect_network_infos()))
+        } else {
+            handle.block_on(self.collect_network_infos())
+        }
     }
 
     #[cfg(feature = "proxy-smoltcp-stack")]

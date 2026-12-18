@@ -3444,7 +3444,17 @@ impl MpSessionManager {
         let mut peer_ids = peer_ids.into_iter().collect::<Vec<_>>();
         peer_ids.sort_unstable();
 
-        let mut snapshots = Vec::with_capacity(peer_ids.len());
+        // Collect all managed handles synchronously (non-blocking try_lock),
+        // then query their drivers concurrently with bounded parallelism and a
+        // single shared deadline so unresponsive drivers never stall snapshots
+        // by O(N * deadline).
+        const RUNTIME_SNAPSHOT_CONCURRENCY: usize = 8;
+        const RUNTIME_SNAPSHOT_OVERALL_DEADLINE: std::time::Duration =
+            std::time::Duration::from_millis(500);
+        let overall_deadline = tokio::time::Instant::now() + RUNTIME_SNAPSHOT_OVERALL_DEADLINE;
+
+        let mut peer_meta = Vec::with_capacity(peer_ids.len());
+        let mut live_queries: Vec<(PeerId, MpSessionHandle)> = Vec::new();
         for peer_id in peer_ids {
             // MP_SQM_PLAN.md S2.6: `has_live_session` distinguishes "no
             // session yet, nothing to reconnect" from "a live session whose
@@ -3477,6 +3487,43 @@ impl MpSessionManager {
                 } else {
                     (None, configured_congestion_control.clone(), false)
                 };
+            if let Some(handle) = handle {
+                live_queries.push((peer_id, handle));
+            }
+            peer_meta.push((peer_id, effective_congestion_control, has_live_session));
+        }
+
+        use futures::StreamExt as _;
+        let sampled_managed: HashMap<PeerId, crate::tunnel::mpquic::MpDriverRuntimeSnapshot> =
+            futures::stream::iter(live_queries.into_iter().map(|(peer_id, handle)| async move {
+                let sampled =
+                    tokio::time::timeout_at(overall_deadline, handle.runtime_snapshot()).await;
+                match sampled {
+                    Ok(Ok(snapshot)) => Some((peer_id, snapshot)),
+                    Ok(Err(error)) => {
+                        tracing::debug!(
+                            ?peer_id,
+                            ?error,
+                            "failed to sample MP session while building runtime snapshot"
+                        );
+                        None
+                    }
+                    Err(_) => {
+                        tracing::debug!(
+                            ?peer_id,
+                            "timed out sampling MP session while building runtime snapshot"
+                        );
+                        None
+                    }
+                }
+            }))
+            .buffer_unordered(RUNTIME_SNAPSHOT_CONCURRENCY)
+            .filter_map(|item| async move { item })
+            .collect()
+            .await;
+
+        let mut snapshots = Vec::with_capacity(peer_meta.len());
+        for (peer_id, effective_congestion_control, has_live_session) in peer_meta {
             // A session a test built by hand has no fingerprint; the CC
             // comparison still covers it.
             let reconnect_required = has_live_session
@@ -3485,39 +3532,13 @@ impl MpSessionManager {
                         .session_fingerprints
                         .get(&peer_id)
                         .is_some_and(|built| *built != configured_fingerprint));
-            let data_plane = match &handle {
-                Some(handle) => tokio::time::timeout(
-                    RUNTIME_SNAPSHOT_TELEMETRY_DEADLINE,
-                    handle.data_plane_status(),
-                )
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .map(|mut status| {
+            let (data_plane, telemetry) = match sampled_managed.get(&peer_id) {
+                Some(sampled) => {
+                    let mut status = sampled.data_plane.clone();
                     status.oversize_ptb = self.ptb_sent.get(&peer_id).map(|n| *n).unwrap_or(0);
-                    status
-                }),
-                None => None,
-            };
-            let telemetry = if let Some(handle) = handle {
-                match path_telemetry_with_deadline(
-                    handle.path_telemetry(),
-                    RUNTIME_SNAPSHOT_TELEMETRY_DEADLINE,
-                )
-                .await
-                {
-                    Ok(telemetry) => telemetry,
-                    Err(error) => {
-                        tracing::debug!(
-                            ?peer_id,
-                            ?error,
-                            "failed to sample MP session while building runtime snapshot"
-                        );
-                        Vec::new()
-                    }
+                    (Some(status), sampled.paths.clone())
                 }
-            } else {
-                Vec::new()
+                None => (None, Vec::new()),
             };
             let telemetry = telemetry
                 .into_iter()
@@ -3687,23 +3708,42 @@ impl MpSessionManager {
             .iter()
             .map(|entry| (*entry.key(), entry.value().clone()))
             .collect::<Vec<_>>();
-        for (peer_id, (handle, congestion_control)) in standalone_sessions {
-            let telemetry = match path_telemetry_with_deadline(
-                handle.path_telemetry(),
-                RUNTIME_SNAPSHOT_TELEMETRY_DEADLINE,
-            )
-            .await
-            {
-                Ok(telemetry) => telemetry,
-                Err(error) => {
-                    tracing::debug!(
-                        ?peer_id,
-                        ?error,
-                        "failed to sample standalone MP session while building runtime snapshot"
-                    );
-                    Vec::new()
-                }
-            };
+        let sampled_standalone: HashMap<PeerId, Vec<MpPathTelemetry>> = futures::stream::iter(
+            standalone_sessions
+                .iter()
+                .map(|(peer_id, (handle, _))| {
+                    let peer_id = *peer_id;
+                    let handle = handle.clone();
+                    async move {
+                        let sampled =
+                            tokio::time::timeout_at(overall_deadline, handle.path_telemetry())
+                                .await;
+                        match sampled {
+                            Ok(Ok(telemetry)) => (peer_id, telemetry),
+                            Ok(Err(error)) => {
+                                tracing::debug!(
+                                    ?peer_id,
+                                    ?error,
+                                    "failed to sample standalone MP session while building runtime snapshot"
+                                );
+                                (peer_id, Vec::new())
+                            }
+                            Err(_) => {
+                                tracing::debug!(
+                                    ?peer_id,
+                                    "timed out sampling standalone MP session while building runtime snapshot"
+                                );
+                                (peer_id, Vec::new())
+                            }
+                        }
+                    }
+                }),
+        )
+        .buffer_unordered(RUNTIME_SNAPSHOT_CONCURRENCY)
+        .collect()
+        .await;
+        for (peer_id, (_handle, congestion_control)) in standalone_sessions {
+            let telemetry = sampled_standalone.get(&peer_id).cloned().unwrap_or_default();
             let paths = telemetry
                 .iter()
                 .map(|path| {

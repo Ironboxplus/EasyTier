@@ -224,11 +224,18 @@ const confirmDeleteNetwork = (event: any) => {
 const runningConfig = ref<NetworkTypes.NetworkConfig | undefined>(undefined);
 const runningConfigInstId = ref<string | undefined>(undefined);
 const mpPatchBusy = ref(false);
+let runningConfigReqSeq = 0;
+let networkInfoReqSeq = 0;
 
 const loadRunningConfig = async (instId: string) => {
+    const seq = ++runningConfigReqSeq;
     runningConfigInstId.value = instId;
     try {
-        runningConfig.value = await props.api.get_network_config(instId);
+        const cfg = await props.api.get_network_config(instId);
+        if (seq !== runningConfigReqSeq || selectedInstanceId.value?.uuid !== instId) {
+            return;
+        }
+        runningConfig.value = cfg;
     } catch (e) {
         console.debug("Failed to load running config", e);
     }
@@ -520,6 +527,7 @@ const loadNetworkInstanceIds = async () => {
 }
 
 const loadCurrentNetworkInfo = async () => {
+    const seq = ++networkInfoReqSeq;
     const selected = selectedInstanceId.value?.uuid;
     if (!selected) {
         curNetworkInfo.value = null;
@@ -536,14 +544,40 @@ const loadCurrentNetworkInfo = async () => {
     if (runningConfigInstId.value !== selected) {
         runningConfig.value = undefined;
         await loadRunningConfig(selected);
+        if (seq !== networkInfoReqSeq || selectedInstanceId.value?.uuid !== selected) {
+            return;
+        }
     }
 
-    let network_info = await props.api.get_network_info(selected);
-    if (selectedInstanceId.value?.uuid !== selected) {
+    let network_info: Awaited<ReturnType<Api.RemoteClient['get_network_info']>>;
+    try {
+        network_info = await props.api.get_network_info(selected);
+    } catch (e) {
+        console.debug("Failed to load current network info", e);
+        if (seq !== networkInfoReqSeq || selectedInstanceId.value?.uuid !== selected) {
+            return;
+        }
+        if (curNetworkInfo.value?.instance_id === selected && curNetworkInfo.value?.detail) {
+            return;
+        }
+        curNetworkInfo.value = {
+            instance_id: selected,
+            running: false,
+            error_msg: t('web.device_management.network_info_unavailable'),
+        } as NetworkTypes.NetworkInstance;
+        return;
+    }
+    if (seq !== networkInfoReqSeq || selectedInstanceId.value?.uuid !== selected) {
         return;
     }
 
     if (!network_info) {
+        // Retain the previous valid running snapshot on transient empty/unavailable
+        // polls so the peer table never flashes empty; only explicit running: false
+        // or switching instances clears it.
+        if (curNetworkInfo.value?.instance_id === selected && curNetworkInfo.value?.detail) {
+            return;
+        }
         curNetworkInfo.value = {
             instance_id: selected,
             running: false,

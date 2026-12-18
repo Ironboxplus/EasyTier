@@ -649,10 +649,22 @@ where
                 let Some(instance) = self.management.instances.instance(instance_id) else {
                     continue;
                 };
-                map.insert(
-                    instance_id.to_string(),
-                    network_instance_running_info(instance.as_ref()).await?,
-                );
+                let info = match network_instance_running_info(instance.as_ref()).await {
+                    Ok(info) => info,
+                    Err(error) => {
+                        tracing::warn!(%instance_id, ?error, "failed to collect network info; emitting error snapshot");
+                        easytier_proto::api::manage::NetworkInstanceRunningInfo {
+                            running: !matches!(
+                                instance.state(),
+                                crate::instance::CoreInstanceState::Created
+                                    | crate::instance::CoreInstanceState::Stopped
+                            ),
+                            error_msg: Some(error.to_string()),
+                            ..Default::default()
+                        }
+                    }
+                };
+                map.insert(instance_id.to_string(), info);
             }
             map
         };

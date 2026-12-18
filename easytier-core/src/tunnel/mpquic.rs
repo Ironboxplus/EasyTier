@@ -1223,6 +1223,19 @@ enum DriverCommand {
     SnapshotDataPlane {
         result: oneshot::Sender<MpDataPlaneStatus>,
     },
+    /// Combined single-round-trip snapshot of both path telemetry and
+    /// data-plane status (used by `MpSessionManager::runtime_snapshots` so one
+    /// status query never pays two serial driver waits per peer).
+    SnapshotRuntime {
+        result: oneshot::Sender<Result<MpDriverRuntimeSnapshot, String>>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct MpDriverRuntimeSnapshot {
+    pub(crate) paths: Vec<MpPathTelemetry>,
+    pub(crate) data_plane: MpDataPlaneStatus,
+    pub(crate) complete: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1578,6 +1591,19 @@ impl MpSessionHandle {
         result_rx.await.map_err(|_| {
             TunnelError::InternalError("mpquic driver dropped data-plane result".into())
         })
+    }
+
+    pub(crate) async fn runtime_snapshot(&self) -> Result<MpDriverRuntimeSnapshot, TunnelError> {
+        let (result, result_rx) = oneshot::channel();
+        self.commands
+            .send(DriverCommand::SnapshotRuntime { result })
+            .map_err(|_| TunnelError::InternalError("mpquic driver is closed".into()))?;
+        result_rx
+            .await
+            .map_err(|_| {
+                TunnelError::InternalError("mpquic driver dropped runtime snapshot result".into())
+            })?
+            .map_err(TunnelError::InternalError)
     }
 
     pub(crate) async fn take_path_events(&self) -> Result<Vec<MpPathEvent>, TunnelError> {
@@ -2419,6 +2445,43 @@ async fn drive(cfg: DriverCfg) -> anyhow::Result<()> {
                             ),
                         };
                         let _ = result.send(status);
+                    }
+                    DriverCommand::SnapshotRuntime { result } => {
+                        let response = if let Some(ci) = conn_index
+                            && let Some(conn) = endpoint.conn_get_mut(ci)
+                        {
+                            let mut paths = Vec::with_capacity(path_specs.len());
+                            let mut complete = true;
+                            for &(local, remote) in &path_specs {
+                                let Ok(path) = conn.get_path(local, remote) else {
+                                    complete = false;
+                                    continue;
+                                };
+                                let state = path.state();
+                                let Ok(stats) = conn.get_path_stats(local, remote) else {
+                                    complete = false;
+                                    continue;
+                                };
+                                paths.push(path_telemetry_from_stats(local, remote, state, stats));
+                            }
+                            let data_plane = match dp.as_mut() {
+                                Some(dp) => {
+                                    dp.refresh(conn);
+                                    dp.status(Some(conn))
+                                }
+                                None => super::mp_dataplane::disabled_status(
+                                    "session built without the data plane; reconnect to enable",
+                                ),
+                            };
+                            Ok(MpDriverRuntimeSnapshot {
+                                paths,
+                                data_plane,
+                                complete,
+                            })
+                        } else {
+                            Err("mpquic connection is not ready".into())
+                        };
+                        let _ = result.send(response);
                     }
                     DriverCommand::PublishAutorateSample => {
                         if let Some(ci) = conn_index {
