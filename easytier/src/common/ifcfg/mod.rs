@@ -334,9 +334,23 @@ pub(crate) fn interface_mtu(name: &str) -> Option<u32> {
 
 #[cfg(unix)]
 pub(crate) fn interface_link_state_by_name(name: &str) -> InterfaceLinkState {
+    use nix::net::if_::InterfaceFlags;
+    if let Ok(addrs) = nix::ifaddrs::getifaddrs() {
+        for ifa in addrs {
+            if ifa.interface_name == name {
+                let flags = ifa.flags;
+                return InterfaceLinkState {
+                    up: flags.contains(InterfaceFlags::IFF_UP),
+                    running: flags.contains(InterfaceFlags::IFF_RUNNING),
+                    loopback: flags.contains(InterfaceFlags::IFF_LOOPBACK),
+                    mtu: interface_mtu(name),
+                };
+            }
+        }
+    }
     InterfaceLinkState {
-        up: true,
-        running: true,
+        up: false,
+        running: false,
         loopback: name == "lo" || name == "lo0",
         mtu: interface_mtu(name),
     }

@@ -275,7 +275,7 @@ pub(crate) struct CorePeerContext {
     send_queue_slots: Arc<Semaphore>,
     peer_events: tokio::sync::broadcast::Sender<PeerContextEvent>,
     events: Arc<dyn CoreEventSink>,
-    netns: Option<crate::socket::NetNamespace>,
+    netns: Mutex<Option<crate::socket::NetNamespace>>,
     #[cfg(feature = "mpquic")]
     egress_inventory: arc_swap::ArcSwapOption<crate::egress::egress_inventory::EgressInventory>,
     #[cfg(feature = "mpquic")]
@@ -334,7 +334,7 @@ impl CorePeerContext {
             send_queue_slots: Arc::new(Semaphore::new(NETWORK_QUEUE_SLOTS)),
             peer_events: tokio::sync::broadcast::channel(PEER_EVENT_CAPACITY).0,
             events: adapters.events,
-            netns: None,
+            netns: Mutex::new(None),
             #[cfg(feature = "mpquic")]
             egress_inventory: arc_swap::ArcSwapOption::empty(),
             #[cfg(feature = "mpquic")]
@@ -346,9 +346,8 @@ impl CorePeerContext {
         }
     }
 
-    pub(crate) fn with_netns(mut self, netns: Option<crate::socket::NetNamespace>) -> Self {
-        self.netns = netns;
-        self
+    pub(crate) fn set_netns(&self, netns: Option<crate::socket::NetNamespace>) {
+        *self.netns.lock().unwrap() = netns;
     }
 
     #[cfg(feature = "mpquic")]
@@ -357,8 +356,9 @@ impl CorePeerContext {
         inventory: Option<Arc<crate::egress::egress_inventory::EgressInventory>>,
     ) {
         if let Some(inv) = inventory.as_ref() {
+            let netns = self.netns.lock().unwrap().clone();
             crate::egress::platform::host_mp_platform()
-                .register_egress_inventory(inv, self.netns.as_ref().map(|n| n.token()));
+                .register_egress_inventory(inv, netns.as_ref().map(|n| n.token()));
         }
         self.egress_inventory.store(inventory);
     }
@@ -947,7 +947,7 @@ impl PeerContext for CorePeerContext {
     }
 
     fn netns(&self) -> Option<crate::socket::NetNamespace> {
-        self.netns.clone()
+        self.netns.lock().unwrap().clone()
     }
 
     #[cfg(feature = "mpquic")]

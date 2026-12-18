@@ -151,7 +151,16 @@ pub struct UpgradedFakeTcpCarrier {
 #[async_trait]
 pub trait HostMpPlatform: Send + Sync + 'static {
     fn get_interface_name_by_ip(&self, ip: &IpAddr) -> Option<String> {
-        let _ = ip;
+        use network_interface::NetworkInterfaceConfig as _;
+        let ifaces = network_interface::NetworkInterface::show().ok()?;
+        for iface in ifaces {
+            if iface.addr.iter().any(|addr| match addr {
+                network_interface::Addr::V4(v4) => IpAddr::V4(v4.ip) == *ip,
+                network_interface::Addr::V6(v6) => IpAddr::V6(v6.ip) == *ip,
+            }) {
+                return Some(iface.name);
+            }
+        }
         None
     }
 
@@ -237,8 +246,59 @@ pub trait HostMpPlatform: Send + Sync + 'static {
         output_ifindex: Option<u32>,
         output_luid: Option<u64>,
     ) -> anyhow::Result<NativeRouteLookup> {
-        let _ = (target, output_ifindex, output_luid);
-        anyhow::bail!("native route lookup not registered on HostMpPlatform")
+        let _ = (output_ifindex, output_luid);
+        #[cfg(all(test, target_os = "linux"))]
+        {
+            let mut cmd = std::process::Command::new("ip");
+            cmd.args(["-o", "route", "get", &target.to_string()]);
+            let out = cmd.output()?;
+            if !out.status.success() {
+                anyhow::bail!("ip route get {target} failed");
+            }
+            let text = String::from_utf8_lossy(&out.stdout);
+            let tokens: Vec<&str> = text.split_whitespace().collect();
+            let mut dev = None;
+            let mut source_ip = None;
+            let mut next_hop = None;
+            let mut table_id = None;
+            let mut i = 0;
+            while i + 1 < tokens.len() {
+                match tokens[i] {
+                    "dev" => {
+                        dev = Some(tokens[i + 1]);
+                        i += 2;
+                    }
+                    "src" => {
+                        source_ip = tokens[i + 1].parse().ok();
+                        i += 2;
+                    }
+                    "via" => {
+                        next_hop = tokens[i + 1].parse().ok();
+                        i += 2;
+                    }
+                    "table" => {
+                        table_id = tokens[i + 1].parse().ok();
+                        i += 2;
+                    }
+                    _ => i += 1,
+                }
+            }
+            let ifindex = dev
+                .and_then(|name| nix::net::if_::if_nametoindex(name).ok());
+            return Ok(NativeRouteLookup {
+                ifindex,
+                luid: None,
+                source_ip,
+                next_hop,
+                route_metric: None,
+                table_id,
+            });
+        }
+        #[cfg(not(all(test, target_os = "linux")))]
+        {
+            let _ = target;
+            anyhow::bail!("native route lookup not registered on HostMpPlatform")
+        }
     }
 
     fn setup_udp_socket2(
@@ -248,11 +308,21 @@ pub trait HostMpPlatform: Send + Sync + 'static {
         bind_dev: Option<&str>,
         socket_mark: Option<u32>,
     ) -> std::io::Result<()> {
-        let _ = (bind_dev, socket_mark);
         socket.set_nonblocking(true)?;
         if bind_addr.is_ipv6() {
             let _ = socket.set_only_v6(true);
         }
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(dev) = bind_dev {
+                socket.bind_device(Some(dev.as_bytes()))?;
+            }
+            if let Some(mark) = socket_mark {
+                socket.set_mark(mark)?;
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (bind_dev, socket_mark);
         socket.bind(&socket2::SockAddr::from(*bind_addr))
     }
 

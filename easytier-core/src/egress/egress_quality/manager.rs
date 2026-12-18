@@ -699,19 +699,21 @@ pub struct EgressQualityManager {
     config: EgressQualityConfig,
     scopes: Arc<DashMap<EgressScope, Arc<ScopeEntry>>>,
     ceiling_state: Arc<Mutex<CeilingState>>,
-    _retain_task: AbortOnDropHandle<()>,
+    _retain_task: Option<AbortOnDropHandle<()>>,
 }
 
 impl EgressQualityManager {
     pub fn new(config: EgressQualityConfig) -> Arc<Self> {
         let scopes: Arc<DashMap<EgressScope, Arc<ScopeEntry>>> = Arc::new(DashMap::new());
         let retain_scopes = scopes.clone();
-        let retain_task = tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                retain_scopes.retain(|_, entry| Arc::strong_count(entry) > 1);
-                retain_scopes.shrink_to_fit();
-            }
+        let retain_task = tokio::runtime::Handle::try_current().ok().map(|handle| {
+            AbortOnDropHandle::new(handle.spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    retain_scopes.retain(|_, entry| Arc::strong_count(entry) > 1);
+                    retain_scopes.shrink_to_fit();
+                }
+            }))
         });
         let ceiling_state = Arc::new(Mutex::new(CeilingState {
             global: config.static_wire_ceiling,
@@ -725,7 +727,7 @@ impl EgressQualityManager {
             config,
             scopes,
             ceiling_state,
-            _retain_task: AbortOnDropHandle::new(retain_task),
+            _retain_task: retain_task,
         })
     }
 

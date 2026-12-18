@@ -262,21 +262,60 @@ mod mp_platform {
                             }
                         })
                         .collect();
-                    let mtu = crate::common::ifcfg::interface_mtu(&iface.name);
+                    #[cfg(unix)]
+                    let link = {
+                        let st = crate::common::ifcfg::interface_link_state_by_name(&iface.name);
+                        InterfaceLinkState {
+                            up: st.up,
+                            running: st.running,
+                            loopback: st.loopback,
+                            mtu: st.mtu,
+                        }
+                    };
+                    #[cfg(target_os = "windows")]
+                    let link = {
+                        let st = crate::common::ifcfg::interface_link_state_by_index(iface.index);
+                        InterfaceLinkState {
+                            up: st.up,
+                            running: st.running,
+                            loopback: st.loopback,
+                            mtu: st.mtu,
+                        }
+                    };
+                    #[cfg(not(any(unix, target_os = "windows")))]
+                    let link = InterfaceLinkState {
+                        up: true,
+                        running: true,
+                        loopback: iface.internal,
+                        mtu: crate::common::ifcfg::interface_mtu(&iface.name),
+                    };
                     EnumeratedInterface {
                         index: iface.index,
                         name: iface.name,
                         addresses,
                         mac_addr: iface.mac_addr,
-                        link: InterfaceLinkState {
-                            up: true,
-                            running: true,
-                            loopback: iface.internal,
-                            mtu,
-                        },
+                        link,
                     }
                 })
                 .collect()
+        }
+
+        fn interface_link_state(&self, name: &str) -> Option<InterfaceLinkState> {
+            #[cfg(unix)]
+            {
+                let st = crate::common::ifcfg::interface_link_state_by_name(name);
+                Some(InterfaceLinkState {
+                    up: st.up,
+                    running: st.running,
+                    loopback: st.loopback,
+                    mtu: st.mtu,
+                })
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = name;
+                None
+            }
         }
 
         fn interface_mtu(&self, name: &str) -> Option<u32> {

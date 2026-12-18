@@ -262,6 +262,57 @@ pub(crate) async fn finish(
     result
 }
 
+struct TokioTcpStreamSocket(TcpStream);
+
+impl tokio::io::AsyncRead for TokioTcpStreamSocket {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for TokioTcpStreamSocket {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+impl crate::socket::tcp::VirtualTcpSocket for TokioTcpStreamSocket {
+    fn into_split(self) -> crate::socket::tcp::VirtualTcpSplit {
+        let (r, w) = self.0.into_split();
+        (Box::new(r), Box::new(w))
+    }
+
+    fn local_addr(&self) -> std::io::Result<std::net::SocketAddr> {
+        self.0.local_addr()
+    }
+
+    fn peer_addr(&self) -> std::io::Result<std::net::SocketAddr> {
+        self.0.peer_addr()
+    }
+}
+
 async fn finish_with(
     stream: TcpStream,
     remote_url: url::Url,
@@ -270,7 +321,22 @@ async fn finish_with(
     upgrader: &dyn Upgrader,
 ) -> Result<FinishOutcome, Error> {
     if mode == TcpHolePunchMode::Tcp {
-        anyhow::bail!("plain TCP mode should stay on core TCP transport");
+        let local_addr = stream
+            .local_addr()
+            .ok()
+            .map(|addr| crate::egress::platform::build_url_from_socket_addr(&addr.to_string(), "tcp").into());
+        let info = crate::proto::common::TunnelInfo {
+            tunnel_type: "tcp".to_string(),
+            local_addr,
+            remote_addr: Some(remote_url.into()),
+        };
+        let tunnel = crate::tunnel::tcp::TcpTunnelUpgrader::new(info)
+            .upgrade(TokioTcpStreamSocket(stream))
+            .map_err(anyhow::Error::from)?;
+        return Ok(FinishOutcome::NewTunnel {
+            tunnel,
+            mp_role: None,
+        });
     }
 
     match upgrader

@@ -558,6 +558,9 @@ where
             foreign_rpc_registrar,
         )?);
         let config = config.connectivity;
+        peer_manager
+            .get_peer_context()
+            .set_netns(config.direct.udp_bind.context.netns.clone());
         let configured_listeners = (connectivity_mode != CoreConnectivityMode::OutboundOnly)
             .then_some(config.listeners.as_ref())
             .flatten();

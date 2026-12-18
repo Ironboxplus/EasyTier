@@ -116,6 +116,7 @@ pub fn is_tunnel_or_loopback_device(device: &str) -> bool {
         || lower.starts_with("utun")
         || lower.starts_with("et_")
         || lower.contains("wintun")
+        || lower.contains("easytier")
 }
 
 pub fn validate_mp_selection(selection: &MpSelectionConfig) -> Result<(), anyhow::Error> {
