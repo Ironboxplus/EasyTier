@@ -696,15 +696,6 @@ impl ZCPacket {
         }
     }
 
-    /// See the field.
-    pub fn set_flow_key(&mut self, key: Option<FlowKey>) {
-        self.flow_hash = key.map(|k| k.0);
-    }
-
-    pub fn flow_key(&self) -> Option<FlowKey> {
-        self.flow_hash.map(FlowKey)
-    }
-
     /// `(class tag, inner flow hash)`; see the field.
     pub fn set_mp_dataplane_tag(&mut self, tag: Option<(u8, u32)>) {
         self.mp_dataplane_tag = tag;

@@ -105,20 +105,22 @@ pub(super) fn classify_mp_dataplane_tag(
     };
     let packet_type = hdr.packet_type;
     if let Some(policy) = mp_session_manager.data_plane_hint() {
-        let inner = match packet_type {
-            t if t == PacketType::Data as u8
-                || t == PacketType::KcpSrc as u8
+        let (tag, inner_flow) = match packet_type {
+            t if t == PacketType::Data as u8 => {
+                let (class, flow) = policy.classify_ip(msg.payload());
+                (class.tag(), flow)
+            }
+            t if t == PacketType::KcpSrc as u8
                 || t == PacketType::KcpDst as u8
                 || t == PacketType::QuicSrc as u8
                 || t == PacketType::QuicDst as u8 =>
             {
-                crate::tunnel::mp_dataplane::parse_inner_ip(msg.payload())
+                let flow = crate::tunnel::mp_dataplane::inner_flow_hash(msg.payload());
+                (crate::tunnel::mp_dataplane::TrafficClass::Proxy.tag(), flow)
             }
-            _ => None,
+            _ => (crate::tunnel::mp_dataplane::TrafficClass::EtControl.tag(), 0),
         };
-        let class = policy.classify(packet_type, inner.as_ref());
-        let inner_flow = crate::tunnel::mp_dataplane::inner_flow_hash(msg.payload());
-        msg.set_mp_dataplane_tag(Some((class.tag(), inner_flow)));
+        msg.set_mp_dataplane_tag(Some((tag, inner_flow)));
     } else {
         let inner_flow = crate::tunnel::mp_dataplane::inner_flow_hash(msg.payload());
         msg.set_mp_dataplane_tag(Some((0, inner_flow)));
