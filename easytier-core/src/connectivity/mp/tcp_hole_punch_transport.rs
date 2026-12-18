@@ -329,6 +329,7 @@ async fn finish_with(
             tunnel_type: "tcp".to_string(),
             local_addr,
             remote_addr: Some(remote_url.into()),
+            ..Default::default()
         };
         let tunnel = crate::tunnel::tcp::TcpTunnelUpgrader::new(info)
             .upgrade(TokioTcpStreamSocket(stream))
