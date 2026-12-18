@@ -3708,36 +3708,33 @@ impl MpSessionManager {
             .iter()
             .map(|entry| (*entry.key(), entry.value().clone()))
             .collect::<Vec<_>>();
+        let standalone_queries: Vec<(PeerId, MpSessionHandle)> = standalone_sessions
+            .iter()
+            .map(|(peer_id, (handle, _))| (*peer_id, handle.clone()))
+            .collect();
         let sampled_standalone: HashMap<PeerId, Vec<MpPathTelemetry>> = futures::stream::iter(
-            standalone_sessions
-                .iter()
-                .map(|(peer_id, (handle, _))| {
-                    let peer_id = *peer_id;
-                    let handle = handle.clone();
-                    async move {
-                        let sampled =
-                            tokio::time::timeout_at(overall_deadline, handle.path_telemetry())
-                                .await;
-                        match sampled {
-                            Ok(Ok(telemetry)) => (peer_id, telemetry),
-                            Ok(Err(error)) => {
-                                tracing::debug!(
-                                    ?peer_id,
-                                    ?error,
-                                    "failed to sample standalone MP session while building runtime snapshot"
-                                );
-                                (peer_id, Vec::new())
-                            }
-                            Err(_) => {
-                                tracing::debug!(
-                                    ?peer_id,
-                                    "timed out sampling standalone MP session while building runtime snapshot"
-                                );
-                                (peer_id, Vec::new())
-                            }
-                        }
+            standalone_queries.into_iter().map(|(peer_id, handle)| async move {
+                let sampled =
+                    tokio::time::timeout_at(overall_deadline, handle.path_telemetry()).await;
+                match sampled {
+                    Ok(Ok(telemetry)) => (peer_id, telemetry),
+                    Ok(Err(error)) => {
+                        tracing::debug!(
+                            ?peer_id,
+                            ?error,
+                            "failed to sample standalone MP session while building runtime snapshot"
+                        );
+                        (peer_id, Vec::new())
                     }
-                }),
+                    Err(_) => {
+                        tracing::debug!(
+                            ?peer_id,
+                            "timed out sampling standalone MP session while building runtime snapshot"
+                        );
+                        (peer_id, Vec::new())
+                    }
+                }
+            }),
         )
         .buffer_unordered(RUNTIME_SNAPSHOT_CONCURRENCY)
         .collect()

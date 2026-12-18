@@ -415,6 +415,13 @@ describe('RemoteManagement MP hot patch', () => {
 
   it('retains previous network info on transient undefined poll and clears only on explicit running: false', async () => {
     vi.useFakeTimers()
+    const settleFake = async () => {
+      for (let i = 0; i < 3; i++) {
+        await vi.advanceTimersByTimeAsync(0)
+        await flushPromises()
+        await nextTick()
+      }
+    }
     const api = runningApi(mpConfig())
     let call = 0
     api.get_network_info = vi.fn(async () => {
@@ -429,20 +436,20 @@ describe('RemoteManagement MP hot patch', () => {
     })
     const wrapper = mountRunning(api)
     try {
-      await settleRemoteManagement()
+      await settleFake()
       const status = wrapper.findComponent({ name: 'Status' })
       expect((status.props('curNetworkInst') as any).running).toBe(true)
       expect((status.props('curNetworkInst') as any).detail.mp_runtime.sample_time_ms).toBe(42)
 
       // Next periodic poll returns undefined (transient read failure): must retain previous detail.
       await vi.advanceTimersByTimeAsync(1100)
-      await settleRemoteManagement()
+      await settleFake()
       expect((status.props('curNetworkInst') as any).running).toBe(true)
       expect((status.props('curNetworkInst') as any).detail?.mp_runtime?.sample_time_ms).toBe(42)
 
       // Explicit running: false response updates state cleanly.
       await vi.advanceTimersByTimeAsync(1100)
-      await settleRemoteManagement()
+      await settleFake()
       expect((status.props('curNetworkInst') as any).running).toBe(false)
     } finally {
       wrapper.unmount()
