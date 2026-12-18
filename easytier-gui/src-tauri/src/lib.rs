@@ -410,7 +410,7 @@ async fn patch_network_config(
         .parse()
         .map_err(|e: uuid::Error| e.to_string())?;
     get_client_manager!()?
-        .handle_patch_network_config(app, instance_id, patch)
+        .handle_patch_network_config(manager::GuiHost(app), instance_id, patch)
         .await
         .map_err(|e| e.to_string())
 }
