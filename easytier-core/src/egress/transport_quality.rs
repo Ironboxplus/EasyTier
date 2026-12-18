@@ -19,10 +19,12 @@
 //! telemetry submodule: shaping is a CAKE queue per egress now
 //! (`tunnel::mpquic::egress_cake`).
 
+#[cfg(feature = "mpquic")]
 pub mod budget;
 pub mod profile;
 pub mod rate;
 
+#[cfg(feature = "mpquic")]
 pub use budget::{EgressDirection, EgressScope};
 pub use profile::{CongestionControlProfile, QualityConfigError, SchedulerState};
 pub use rate::{TransportByteRate, WireBitrate};

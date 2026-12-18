@@ -16,6 +16,7 @@ use crate::{foundation::time::error::Elapsed, packet::ZCPacket, proto::common::T
 pub use crate::socket::IpVersion;
 
 pub mod buf;
+#[cfg(feature = "mpquic")]
 pub mod datagram_carrier;
 pub(crate) mod encrypt;
 pub mod filter;

@@ -17,6 +17,7 @@ pub mod wireguard;
 #[cfg(feature = "quic")]
 pub mod quic;
 
+#[cfg(feature = "mpquic")]
 pub use easytier_core::tunnel::datagram_carrier;
 pub use easytier_core::tunnel::mp_plugin;
 #[cfg(feature = "mpquic")]
