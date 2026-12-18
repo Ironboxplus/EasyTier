@@ -191,7 +191,7 @@ impl CoreInstanceConfig {
                     0
                 };
             anyhow::ensure!(
-                flags.mtu.checked_sub(overhead).is_some(),
+                flags.mtu == 0 || flags.mtu.checked_sub(overhead).is_some(),
                 "MTU must be at least {overhead} bytes when UDP FEC is enabled"
             );
         }
@@ -454,12 +454,12 @@ mod tests {
             let mut flags = config.get_flags();
             flags.enable_udp_fec = true;
             flags.enable_encryption = encryption;
-            for mtu in [0, overhead - 1] {
+            for mtu in [1, overhead - 1] {
                 flags.mtu = mtu;
                 config.set_flags(flags.clone());
                 assert!(CoreInstanceConfig::from_toml(&config).is_err());
             }
-            for mtu in [overhead, 1280, 1380] {
+            for mtu in [0, overhead, 1280, 1380] {
                 flags.mtu = mtu;
                 config.set_flags(flags.clone());
                 assert!(CoreInstanceConfig::from_toml(&config).is_ok());

@@ -1677,7 +1677,7 @@ socketMark = "0"
         flags.enable_ipv6 = false;
         flags.relay_network_whitelist = "".to_string();
         flags.prefer_peer_relay = true;
-        flags.mtu = 0;
+        flags.mtu = 1200;
         flags.foreign_relay_bps_limit = u64::MAX - 1;
         flags.instance_recv_bps_limit = u64::MAX - 2;
         flags.data_compress_algo = CompressionAlgoPb::Zstd.into();
@@ -1694,7 +1694,7 @@ socketMark = "0"
         assert!(dumped.contains("bind_device = false"));
         assert!(dumped.contains("enable_ipv6 = false"));
         assert!(dumped.contains("relay_network_whitelist = \"\""));
-        assert!(dumped.contains("mtu = 0"));
+        assert!(dumped.contains("mtu = 1200"));
         assert!(dumped.contains("foreign_relay_bps_limit = \"18446744073709551614\""));
         assert!(dumped.contains("instance_recv_bps_limit = \"18446744073709551613\""));
         assert!(dumped.contains("data_compress_algo = \"Zstd\""));
@@ -1711,7 +1711,7 @@ socketMark = "0"
         assert!(!reloaded_flags.enable_ipv6);
         assert_eq!(reloaded_flags.relay_network_whitelist, "");
         assert!(reloaded_flags.prefer_peer_relay);
-        assert_eq!(reloaded_flags.mtu, 0);
+        assert_eq!(reloaded_flags.mtu, 1200);
         assert_eq!(reloaded_flags.foreign_relay_bps_limit, u64::MAX - 1);
         assert_eq!(reloaded_flags.instance_recv_bps_limit, u64::MAX - 2);
         assert_eq!(

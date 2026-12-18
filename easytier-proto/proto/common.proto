@@ -10,7 +10,9 @@ message Flags {
   string dev_name = 2 [(easytier.flag) = { default: "", form: true }];
   bool enable_encryption = 3 [(easytier.flag) = { default: "true", api: { field: "disable_encryption", negate: true } }];
   bool enable_ipv6 = 4 [(easytier.flag) = { default: "true", api: { field: "disable_ipv6", negate: true } }];
-  uint32 mtu = 5 [(easytier.flag) = { default: "1380", form: true }];
+  // 0 = automatic: 1380 (upstream's default), lowered to what one MP datagram
+  // carries while the datagram data plane is on (`mp_dataplane::auto_nic_mtu`).
+  uint32 mtu = 5 [(easytier.flag) = { default: "0", form: true }];
   bool latency_first = 6 [(easytier.flag) = { default: "false" }];
   bool enable_exit_node = 7 [(easytier.flag) = { default: "false" }];
   bool no_tun = 8 [(easytier.flag) = { default: "false" }];

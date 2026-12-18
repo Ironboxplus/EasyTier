@@ -1080,12 +1080,51 @@ pub struct NicCtx {
 }
 
 impl NicCtx {
+    #[cfg(feature = "mpquic")]
+    fn egress_pmtu(global_ctx: &ArcGlobalCtx) -> Option<u32> {
+        let inventory = global_ctx.get_egress_inventory()?;
+        inventory
+            .snapshot()
+            .interfaces
+            .values()
+            .filter(|interface| interface.is_eligible)
+            .filter_map(|interface| interface.mtu)
+            .filter(|mtu| *mtu > 0)
+            .min()
+    }
+
+    #[cfg(feature = "mpquic")]
+    fn datagram_data_plane_enabled(flags: &easytier_core::proto::common::Flags) -> bool {
+        flags
+            .mp
+            .as_ref()
+            .is_some_and(|mp| mp.enabled && mp.data_plane.as_ref().is_some_and(|plane| plane.enabled))
+    }
+
     fn virtual_nic_config(global_ctx: &ArcGlobalCtx) -> VirtualNicConfig {
         let flags = global_ctx.get_flags();
-        let mut mtu = flags.mtu;
-        if flags.enable_encryption {
-            mtu -= easytier_core::packet::StandardAeadTail::SIZE as u32;
-        }
+        let encryption_cost = if flags.enable_encryption {
+            easytier_core::packet::StandardAeadTail::SIZE as u32
+        } else {
+            0
+        };
+        let mut mtu = if flags.mtu != 0 {
+            flags.mtu.saturating_sub(encryption_cost)
+        } else {
+            #[cfg(feature = "mpquic")]
+            let auto = if Self::datagram_data_plane_enabled(&flags) {
+                easytier_core::tunnel::mp_dataplane::auto_nic_mtu(
+                    true,
+                    Self::egress_pmtu(global_ctx),
+                    false,
+                )
+            } else {
+                easytier_core::tunnel::mp_dataplane::DEFAULT_NIC_MTU.saturating_sub(encryption_cost)
+            };
+            #[cfg(not(feature = "mpquic"))]
+            let auto = 1380u32.saturating_sub(encryption_cost);
+            auto
+        };
         if flags.enable_udp_fec {
             mtu = mtu
                 .checked_sub(easytier_core::packet::FEC_MAX_OVERHEAD as u32)
