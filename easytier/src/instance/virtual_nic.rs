@@ -1082,19 +1082,12 @@ pub struct NicCtx {
 impl NicCtx {
     #[cfg(feature = "mpquic")]
     fn egress_pmtu(global_ctx: &ArcGlobalCtx) -> Option<u32> {
-        let inventory = global_ctx.get_egress_inventory()?;
-        inventory
-            .snapshot()
-            .interfaces
-            .values()
-            .filter(|interface| interface.is_eligible)
-            .filter_map(|interface| interface.mtu)
-            .filter(|mtu| *mtu > 0)
-            .min()
+        let _g = global_ctx.net_ns.guard();
+        crate::common::network::min_eligible_egress_mtu()
     }
 
     #[cfg(feature = "mpquic")]
-    fn datagram_data_plane_enabled(flags: &easytier_core::proto::common::Flags) -> bool {
+    fn datagram_data_plane_enabled(flags: &crate::proto::common::Flags) -> bool {
         flags
             .mp
             .as_ref()

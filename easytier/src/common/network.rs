@@ -738,6 +738,37 @@ mod inventory_bridge {
         }
         None
     }
+
+    pub(crate) fn min_eligible_egress_mtu() -> Option<u32> {
+        let current = current_thread_netns_id();
+        let inventories: Vec<Arc<EgressInventory>> = {
+            let mut links = LINKS.lock().unwrap();
+            links.retain(|e| e.inventory.strong_count() > 0);
+            links
+                .iter()
+                .filter(|e| e.netns_id.is_none() || current.is_none() || e.netns_id == current)
+                .filter_map(|e| e.inventory.upgrade())
+                .collect()
+        };
+        inventories
+            .iter()
+            .flat_map(|inv| {
+                let snapshot = inv.snapshot();
+                snapshot
+                    .interfaces
+                    .values()
+                    .filter(|interface| interface.is_eligible)
+                    .filter_map(|interface| interface.mtu)
+                    .filter(|mtu| *mtu > 0)
+                    .collect::<Vec<_>>()
+            })
+            .min()
+    }
+}
+
+#[cfg(feature = "mpquic")]
+pub(crate) fn min_eligible_egress_mtu() -> Option<u32> {
+    inventory_bridge::min_eligible_egress_mtu()
 }
 
 #[cfg(feature = "mpquic")]
