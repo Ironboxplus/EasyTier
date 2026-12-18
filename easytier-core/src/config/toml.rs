@@ -1050,16 +1050,25 @@ impl ConfigLoader for TomlConfig {
         self.config.lock().unwrap().flags.clone()
     }
 
-    fn patch_flags(&self, flags: FlagsPatch) {
+    fn patch_flags(&self, mut flags: FlagsPatch) {
         // Protobuf merge: an update overwrites exactly the fields it carries,
         // and presence is the encoding, so a flag explicitly set to its default
         // value is applied like any other. Optionize's merge cannot express that
         // here, because the one flattened nullable field would have to assign
         // unconditionally.
+        //
+        // Nested message `mp` (`MpConfig`) carries whole-object replacement
+        // semantics (it has repeated lists and proto3 zero-default scalars like
+        // `switch_min_ms = 0`): proto3 merge would append repeated fields and
+        // fail to clear scalars back to 0. Replace `mp` atomically instead.
+        let replaced_mp = flags.mp.take();
         let mut config = self.config.lock().unwrap();
         let update = prost::Message::encode_to_vec(&flags);
         prost::Message::merge(&mut config.flags, update.as_slice())
             .expect("decoding the bytes just encoded cannot fail");
+        if let Some(mp) = replaced_mp {
+            config.flags.mp = Some(mp);
+        }
     }
 
     fn get_exit_nodes(&self) -> Vec<IpAddr> {
