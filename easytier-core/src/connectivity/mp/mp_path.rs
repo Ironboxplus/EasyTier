@@ -1469,22 +1469,26 @@ mod tests {
 
         let failed = spec();
         let failed_key = failed.key;
+        let _c1 = failed.carrier.clone();
         table.upsert(failed, now - std::time::Duration::from_secs(20));
         table.begin_validation(&failed_key);
         table.record_validation(&failed_key, false);
 
         let stale = spec();
         let stale_key = stale.key;
+        let _c2 = stale.carrier.clone();
         table.upsert(stale, now - std::time::Duration::from_secs(11));
         table.begin_validation(&stale_key);
 
         let fresh = spec();
         let fresh_key = fresh.key;
+        let _c3 = fresh.carrier.clone();
         table.upsert(fresh, now - std::time::Duration::from_secs(5));
         table.begin_validation(&fresh_key);
 
         let active = spec();
         let active_key = active.key;
+        let _c4 = active.carrier.clone();
         table.upsert(active, now - std::time::Duration::from_secs(20));
         table.set_state(&active_key, PathLifecycleState::AVAILABLE);
 

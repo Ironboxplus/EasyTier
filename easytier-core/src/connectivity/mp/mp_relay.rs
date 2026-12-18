@@ -695,9 +695,10 @@ mod tests {
         let via = RelayPathIdentity::from_origin(101, 202, 303, 7);
         let also_via = RelayPathIdentity::from_origin(101, 505, 303, 7);
         let other_hop = RelayPathIdentity::from_origin(101, 202, 404, 7);
-        for identity in [via, also_via, other_hop] {
-            let _ = transport.open_source_path(identity);
-        }
+        let _carriers: Vec<_> = [via, also_via, other_hop]
+            .into_iter()
+            .map(|identity| transport.open_source_path(identity))
+            .collect();
 
         let mut listed = transport.paths_for_egress_first_hop(303);
         listed.sort_by_key(|identity| identity.destination_peer_id);

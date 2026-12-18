@@ -9196,10 +9196,14 @@ mod tests {
             )
             .await
             .expect("offering a tracked key on a closed session must re-establish");
-        assert!(
-            matches!(client_outcome, OfferPathResult::NewTunnel(_)),
-            "must establish a fresh tunnel instead of returning PathAdded on a closed handle"
-        );
+        let OfferPathResult::NewTunnel(client_tunnel) = client_outcome else {
+            panic!("must establish a fresh tunnel instead of returning PathAdded on a closed handle");
+        };
+        let (_rx, mut tx) = client_tunnel.split();
+        tx.send(crate::packet::ZCPacket::new_with_payload(b"reopen"))
+            .await
+            .unwrap();
+        tx.flush().await.unwrap();
         let server_outcome = server_task.await.unwrap().unwrap();
         assert!(matches!(server_outcome, OfferPathResult::NewTunnel(_)));
     }
@@ -9258,14 +9262,18 @@ mod tests {
             )
             .await
             .expect("offering a new key on a closed session must re-establish");
-        assert!(
-            matches!(client_outcome, OfferPathResult::NewTunnel(_)),
-            "must establish a fresh tunnel instead of failing add_path_to_session and marking candidate Dead"
-        );
+        let OfferPathResult::NewTunnel(client_tunnel) = client_outcome else {
+            panic!("must establish a fresh tunnel instead of failing add_path_to_session and marking candidate Dead");
+        };
         assert_ne!(
             client_manager.candidate_state(7, &new_key).await,
             Some(PathLifecycleState::Dead)
         );
+        let (_rx, mut tx) = client_tunnel.split();
+        tx.send(crate::packet::ZCPacket::new_with_payload(b"reopen-new"))
+            .await
+            .unwrap();
+        tx.flush().await.unwrap();
         let server_outcome = server_task.await.unwrap().unwrap();
         assert!(matches!(server_outcome, OfferPathResult::NewTunnel(_)));
     }
