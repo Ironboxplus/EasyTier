@@ -9106,19 +9106,16 @@ mod tests {
         );
 
         let server_spec = path_spec(server_path, client_addr);
-        let server_task = tokio::spawn({
-            let server_manager = server_manager.clone();
-            async move {
-                server_manager
-                    .offer_path_spec(
-                        8,
-                        true,
-                        server_spec,
-                        format!("mpquic://{client_addr}").parse().unwrap(),
-                        "mpquic",
-                    )
-                    .await
-            }
+        let server_task = tokio::spawn(async move {
+            server_manager
+                .offer_path_spec(
+                    8,
+                    true,
+                    server_spec,
+                    format!("mpquic://{client_addr}").parse().unwrap(),
+                    "mpquic",
+                )
+                .await
         });
 
         let client_outcome = client_manager
@@ -9171,19 +9168,16 @@ mod tests {
         let new_key = new_spec.key;
         let new_server_spec = path_spec(new_server_path, new_client_addr);
 
-        let server_task = tokio::spawn({
-            let server_manager = server_manager.clone();
-            async move {
-                server_manager
-                    .offer_path_spec(
-                        8,
-                        true,
-                        new_server_spec,
-                        format!("mpquic://{new_client_addr}").parse().unwrap(),
-                        "mpquic",
-                    )
-                    .await
-            }
+        let server_task = tokio::spawn(async move {
+            server_manager
+                .offer_path_spec(
+                    8,
+                    true,
+                    new_server_spec,
+                    format!("mpquic://{new_client_addr}").parse().unwrap(),
+                    "mpquic",
+                )
+                .await
         });
 
         let client_outcome = client_manager

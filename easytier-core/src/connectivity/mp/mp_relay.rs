@@ -929,7 +929,7 @@ mod tests {
             .deliver_inbound(RelayDatagram::from_identity(client_identity, vec![4, 5]))
             .await
             .expect_err("delivery to a dropped relay carrier must fail instead of silently filling a dead queue");
-        assert_eq!(deliver_err.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(deliver_err.kind(), std::io::ErrorKind::BrokenPipe);
 
         let second = transport.prepare_inbound(&initial, 303).await.unwrap();
         assert!(

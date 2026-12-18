@@ -5526,7 +5526,10 @@ mod tests {
                 let paths = client_handle.path_telemetry().await.unwrap();
                 if paths
                     .iter()
-                    .any(|p| p.local_addr == c2_addr && p.state == tquic::PathState::Validated)
+                    .any(|p| {
+                        p.local_addr == c2_addr
+                            && p.validation_state == tquic::PathState::Validated
+                    })
                 {
                     break;
                 }
@@ -5592,7 +5595,10 @@ mod tests {
                 let paths = client_handle.path_telemetry().await.unwrap();
                 if paths
                     .iter()
-                    .any(|p| p.local_addr == c2_addr && p.state == tquic::PathState::Validated)
+                    .any(|p| {
+                        p.local_addr == c2_addr
+                            && p.validation_state == tquic::PathState::Validated
+                    })
                 {
                     break;
                 }
