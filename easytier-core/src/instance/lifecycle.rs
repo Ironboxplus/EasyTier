@@ -105,6 +105,7 @@ where
 
     async fn start_components(&self) -> anyhow::Result<()> {
         if let Some(config) = self.toml_config() {
+            use crate::config::toml::ConfigLoader as _;
             let flags = config.get_flags();
             if let Some(limit) = flags.egress_wire_limit_bps {
                 crate::config::mp::validate_egress_wire_limit_bps(limit)?;

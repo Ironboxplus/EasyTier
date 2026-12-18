@@ -20,7 +20,7 @@ use std::{
 };
 
 use crate::{
-    connector::mp_path::{CarrierKind, ResourceGroupId},
+    connectivity::mp::mp_path::{CarrierKind, ResourceGroupId},
     proto::common::{MpPathPolicy, MpSelectionConfig},
     tunnel::mpquic::PathKey,
 };

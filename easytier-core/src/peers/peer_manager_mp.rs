@@ -17,10 +17,7 @@ use crate::{
     config::{PeerId, mp::gen_default_mp_config},
     connectivity::mp::{
         mp_path::{FirstHopHealth, FirstHopQuality, MpPathSpec},
-        mp_relay::{
-            RelayDatagram, RelayNextHopTransport, RelayPathIdentity,
-            retire_relay_paths_for_first_hop,
-        },
+        mp_relay::{RelayDatagram, RelayNextHopTransport, RelayPathIdentity, relay_path_spec},
         mp_session::{MpSessionManager, OfferPathResult},
     },
     egress::{
@@ -265,16 +262,14 @@ impl PeerManagerCore {
                             admission_for_attach.egress_first_hop_peer_id,
                         )
                         .await;
-                        let spec = MpPathSpec::for_relay_next_hop(
+                        let spec = relay_path_spec(
+                            admission_for_attach.identity,
                             admission_for_attach.carrier.clone(),
-                            admission_for_attach.remote_addr,
-                            admission_for_attach.identity.first_hop_peer_id,
                             admission_for_attach.egress_first_hop_peer_id,
-                            admission_for_attach.route_generation,
-                            egress_device,
+                            egress_device.as_deref(),
                         );
                         let remote_url = build_url_from_socket_addr(
-                            &admission_for_attach.remote_addr.to_string(),
+                            &admission_for_attach.identity.remote_addr.to_string(),
                             "mpquic",
                         );
                         match session_manager
@@ -374,6 +369,10 @@ impl PeerManagerCore {
         }
     }
 
+    pub(crate) fn get_global_ctx(&self) -> ArcPeerContext {
+        self.context.clone()
+    }
+
     async fn run_mp_egress_inventory_lifecycle(&self, inventory: EgressInventory) {
         let mut event_receiver = inventory.subscribe();
         let manager = self.mp.mp_session_manager.clone();
@@ -381,32 +380,33 @@ impl PeerManagerCore {
         let context = self.context.clone();
         self.tasks.lock().await.spawn(async move {
             let initial = inventory.snapshot();
-            manager.update_egress_inventory_snapshot(&initial).await;
+            let _ = manager.reconcile_egress_bindings(&initial).await;
             loop {
                 match event_receiver.recv().await {
-                    Ok(EgressInventoryEvent::SnapshotUpdated {
-                        snapshot,
-                        changed,
-                        removed,
-                        ..
-                    }) => {
+                    Ok(EgressInventoryEvent::Reconciled { snapshot, diff, .. }) => {
                         Self::invalidate_stale_egress_quality_scopes(
                             &context,
                             &snapshot,
-                            changed.iter().chain(removed.iter()).cloned(),
+                            diff.changed.iter().chain(diff.removed.iter()).cloned(),
                         );
                         let retired = manager
-                            .reconcile_egress_inventory(&snapshot, &changed, &removed)
-                            .await;
+                            .reconcile_egress_bindings(&snapshot)
+                            .await
+                            .unwrap_or(0);
                         let mp_enabled = context.flags().mp.as_ref().is_some_and(|m| m.enabled);
-                        if mp_enabled && (retired > 0 || !changed.is_empty() || !removed.is_empty()) {
+                        if mp_enabled
+                            && (retired > 0 || !diff.changed.is_empty() || !diff.removed.is_empty())
+                        {
                             p2p_demand_notify.notify();
                         }
                     }
-                    Ok(EgressInventoryEvent::WatchFailed { .. }) => {}
+                    Ok(
+                        EgressInventoryEvent::RefreshFailed { .. }
+                        | EgressInventoryEvent::WatchFailed { .. },
+                    ) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         let snapshot = inventory.snapshot();
-                        manager.update_egress_inventory_snapshot(&snapshot).await;
+                        let _ = manager.reconcile_egress_bindings(&snapshot).await;
                         event_receiver = event_receiver.resubscribe();
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -487,8 +487,11 @@ impl PeerManagerCore {
                                     .iter()
                                     .any(|provider| provider == "relay-next-hop")
                             {
-                                let bridge_entries =
-                                    peer_manager.mp.mp_relay_transport.clear_all();
+                                let bridge_entries = peer_manager
+                                    .mp
+                                    .mp_relay_transport
+                                    .retire_all_paths()
+                                    .len();
                                 if bridge_entries > 0 {
                                     tracing::info!(
                                         bridge_entries,
@@ -868,28 +871,25 @@ impl PeerManagerCore {
                 };
                 self.mp.mp_relay_offer_backoff.insert(backoff_key, (offers, now));
 
-                let identity = RelayPathIdentity {
-                    source_peer_id: self.my_peer_id,
+                let identity = RelayPathIdentity::from_origin(
+                    self.my_peer_id,
                     destination_peer_id,
                     first_hop_peer_id,
-                };
-                let (carrier, remote_addr) = self
-                    .mp
-                    .mp_relay_transport
-                    .open_source_path(identity, route_generation);
+                    route_generation,
+                );
+                let remote_addr = identity.remote_addr;
+                let carrier = self.mp.mp_relay_transport.open_source_path(identity);
                 let egress_device = Self::relay_first_hop_egress_device(
                     &self.peers,
                     &self.foreign_network_client,
                     first_hop_peer_id,
                 )
                 .await;
-                let spec = MpPathSpec::for_relay_next_hop(
+                let spec = relay_path_spec(
+                    identity,
                     carrier,
-                    remote_addr,
                     first_hop_peer_id,
-                    first_hop_peer_id,
-                    route_generation,
-                    egress_device,
+                    egress_device.as_deref(),
                 );
                 let key = spec.key();
                 let remote_url = build_url_from_socket_addr(&remote_addr.to_string(), "mpquic");
@@ -978,8 +978,18 @@ impl PeerManagerCore {
                 if Self::relay_next_hop_is_live(&peers, &foreign_network_client, removed_peer_id) {
                     continue;
                 }
-                let _ =
-                    retire_relay_paths_for_first_hop(&manager, &transport, removed_peer_id).await;
+                for identity in transport.paths_for_egress_first_hop(removed_peer_id) {
+                    if let Ok(true) = manager
+                        .retire_path_by_addresses(
+                            identity.destination_peer_id,
+                            identity.local_addr,
+                            identity.remote_addr,
+                        )
+                        .await
+                    {
+                        transport.retire_path(&identity);
+                    }
+                }
             }
         });
     }

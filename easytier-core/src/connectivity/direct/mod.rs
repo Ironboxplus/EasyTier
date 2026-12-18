@@ -866,7 +866,13 @@ where
                     let iface_v4: Vec<u32> =
                         local_ips.interface_ipv4s.iter().map(|ip| ip.addr).collect();
                     let pub_v4 = local_ips.public_ipv4.map(|ip| ip.addr);
-                    let route = self.peer_manager.get_route().get_peer_info(dst_peer_id).await;
+                    let route = self
+                        .peer_manager
+                        .get_route()
+                        .list_routes()
+                        .await
+                        .into_iter()
+                        .find(|r| r.peer_id == dst_peer_id);
                     let stun = route.as_ref().and_then(|r| r.stun_info.as_ref());
                     mp_udp_direct::udp_direct_fingerprint(
                         &iface_v4,

@@ -316,7 +316,7 @@ where
         let mut backoff =
             BackOff::new(vec![1000, 1000, 2000, 4000, 4000, 8000, 8000, 16000, 64000]);
         let mut round = 0;
-        let mut port_idx = rand::random();
+        let mut port_idx: usize = rand::random();
 
         loop {
             backoff.sleep_for_next_backoff().await;
@@ -346,17 +346,19 @@ where
                 #[cfg(feature = "mpquic")]
                 if task_info.mp {
                     if let Some(peer_mgr) = self.peer_mgr.as_ref() {
-                        match super::mp::punch_mp_sym_to_cone(
+                        let mut port_idx_u32 = port_idx as u32;
+                        let mp_ret = super::mp::punch_mp_sym_to_cone(
                             peer_mgr,
                             &self.runtime,
                             &self.stun,
                             task_info.dst_peer_id,
                             task_info.my_nat_type,
                             round,
-                            &mut port_idx,
+                            &mut port_idx_u32,
                         )
-                        .await
-                        {
+                        .await;
+                        port_idx = port_idx_u32 as usize;
+                        match mp_ret {
                             Ok(super::mp::MpUdpPunchOutcome::Done) => break,
                             Ok(super::mp::MpUdpPunchOutcome::InvalidServiceKey) => {
                                 self.blacklist.insert(task_info.dst_peer_id);

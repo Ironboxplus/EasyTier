@@ -203,11 +203,12 @@ function rxBytes(info: PeerRoutePair) {
 }
 
 function lossRate(info: PeerRoutePair) {
-  // OWD_AUTORATE_PLAN.md 1.5: the mean over the connections, like `latencyMs`.
-  const lossSum = statsCommon(info, 'loss_rate')
-  if (lossSum === undefined)
+  const conns = peerConns(info)
+  if (!conns.length)
     return ''
-  const mean = lossSum / Math.max(info.peer!.conns.length, 1)
+  // OWD_AUTORATE_PLAN.md 1.5: the mean over the connections, like `latencyMs`.
+  const lossSum = statsCommon(info, 'loss_rate') ?? 0
+  const mean = lossSum / conns.length
   return `${Math.round(mean * 100)}%`
 }
 function version(info: PeerRoutePair) {

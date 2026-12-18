@@ -17,8 +17,8 @@ use dashmap::{DashMap, mapref::entry::Entry};
 use tokio::sync::{Mutex, mpsc};
 
 use crate::{
-    common::PeerId,
-    connector::mp_path::{CarrierKind, MpPathSpec, ResourceGroupId},
+    config::PeerId,
+    connectivity::mp::mp_path::{CarrierKind, MpPathSpec, ResourceGroupId},
     tunnel::mpquic::MpDatagramPath,
 };
 

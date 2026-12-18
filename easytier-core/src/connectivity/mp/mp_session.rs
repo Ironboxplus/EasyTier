@@ -8,9 +8,11 @@ use dashmap::DashMap;
 use tokio::sync::{Mutex, RwLock};
 
 use crate::{
-    common::{
+    config::{
         PeerId,
-        config::{gen_default_mp_config, mp_reconnect_fingerprint, validate_mp_config},
+        mp::{gen_default_mp_config, mp_reconnect_fingerprint, validate_mp_config},
+    },
+    egress::{
         egress_quality::EgressQualityManager,
         transport_quality::{
             CongestionControlProfile,
@@ -27,6 +29,22 @@ use crate::{
         mp_dataplane::{DataPlanePolicy, OversizePolicy, disabled_status, inner_packet_limit},
     },
 };
+
+fn debug_name_to_kebab(value: impl std::fmt::Debug) -> String {
+    let value = format!("{value:?}");
+    let mut output = String::with_capacity(value.len());
+    for (index, ch) in value.chars().enumerate() {
+        if ch.is_ascii_uppercase() {
+            if index > 0 {
+                output.push('-');
+            }
+            output.push(ch.to_ascii_lowercase());
+        } else {
+            output.push(ch);
+        }
+    }
+    output
+}
 
 use super::{
     mp_manual::ManualUdpPathConfig,
@@ -522,7 +540,7 @@ pub(crate) struct PunchWanSummary {
 const PUNCH_DROP_BACKOFF_MS: [u64; 7] = [5_000, 10_000, 20_000, 40_000, 80_000, 160_000, 300_000];
 
 struct PunchDropBackoff {
-    backoff: crate::connector::udp_hole_punch::BackOff,
+    backoff: crate::connectivity::hole_punch::policy::BackOff,
     held_until: Instant,
 }
 
@@ -1142,7 +1160,7 @@ fn resolve_candidate_path_policy<'a>(
     path_policies: &'a [MpPathPolicy],
 ) -> Option<&'a MpPathPolicy> {
     let egress_device = spec.egress_device_name();
-    let carrier_kind = crate::utils::debug_name_to_kebab(spec.carrier_kind);
+    let carrier_kind = debug_name_to_kebab(spec.carrier_kind);
     let remote_endpoint = remote_addr.to_string();
     resolve_path_policy(path_policies, egress_device, &carrier_kind, &remote_endpoint)
 }
@@ -1381,7 +1399,7 @@ impl MpSessionManager {
             .punch_drops
             .entry((peer_id, kind))
             .or_insert_with(|| PunchDropBackoff {
-                backoff: crate::connector::udp_hole_punch::BackOff::new(
+                backoff: crate::connectivity::hole_punch::policy::BackOff::new(
                     PUNCH_DROP_BACKOFF_MS.to_vec(),
                 ),
                 held_until: Instant::now(),
@@ -4176,18 +4194,18 @@ mod tests {
     }
 
     use crate::{
-        common::egress_quality::EgressQualityConfig,
-        connector::mp_path::{
+        connectivity::mp::mp_path::{
             CarrierKind, MpPathProvider, MpPathSpec, PathLifecycleState, PathMeasurements,
             UdpMpPathProvider,
         },
+        egress::egress_quality::EgressQualityConfig,
+        packet::ZCPacket,
         tunnel::{
-            Tunnel, TunnelConnector, TunnelListener,
+            Tunnel,
             mpquic::{MpDatagramPath, MpQuicTunnelConnector, MpQuicTunnelListener},
-            packet_def::ZCPacket,
         },
     };
-    use futures_util::{SinkExt, StreamExt};
+    use futures::{SinkExt, StreamExt};
     use std::{
         net::SocketAddr,
         sync::atomic::{AtomicUsize, Ordering},
@@ -8876,8 +8894,23 @@ mod tests {
             config_b,
             test_egress_quality_manager(),
         ));
-        let global_a = crate::common::global_ctx::tests::get_mock_global_ctx();
-        let global_b = crate::common::global_ctx::tests::get_mock_global_ctx();
+        let make_mock_ctx = || {
+            let store = crate::config::runtime::CoreRuntimeConfigStore::new(
+                crate::config::runtime::CoreRuntimeConfig::default(),
+                Arc::new(crate::config::runtime::PeerRuntimeSnapshot::default()),
+            );
+            crate::peers::context::CorePeerContext::new(
+                store,
+                Arc::new(()),
+                crate::peers::context::CorePeerContextAdapters {
+                    stun_info_source: None,
+                    events: Arc::new(crate::events::NoopCoreEventSink),
+                    credential_storage: None,
+                },
+            )
+        };
+        let global_a = make_mock_ctx();
+        let global_b = make_mock_ctx();
 
         let server_manager = manager_b.clone();
         let server =

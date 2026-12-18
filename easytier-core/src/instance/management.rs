@@ -63,10 +63,6 @@ where
         self.peer_manager.my_peer_id()
     }
 
-    pub fn peer_manager(&self) -> Arc<crate::peers::peer_manager::PeerManagerCore> {
-        self.peer_manager.clone()
-    }
-
     pub fn packet_plane(&self) -> Arc<CorePacketPlane> {
         self.packet_plane.clone()
     }

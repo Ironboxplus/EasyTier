@@ -8,10 +8,10 @@ use smoltcp::{
 use std::{
     ops::{Deref, DerefMut},
     sync::Arc,
+    time::Instant,
 };
 use tokio::sync::mpsc;
 
-pub(super) const TCP_TIMEOUT: Duration = Duration::from_secs(60);
 pub(super) const TCP_LISTENER_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// `BufferSize` is used to configure the size of the socket buffer.

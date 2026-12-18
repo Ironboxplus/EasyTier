@@ -29,11 +29,37 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot};
 
-use super::common::{BindDev, FramedReader, FramedWriter, TunnelWrapper, bind};
-use super::{
-    FromUrl, IpVersion, SplitTunnel, Tunnel, TunnelConnector, TunnelError, TunnelInfo,
-    TunnelListener,
-};
+use super::framed::{FramedReader, FramedWriter};
+use super::wrapper::TunnelWrapper;
+use super::{IpVersion, SplitTunnel, Tunnel, TunnelError, TunnelInfo};
+use crate::egress::platform::build_url_from_socket_addr;
+
+#[derive(Clone, Debug, Default)]
+enum BindDev {
+    #[default]
+    Disabled,
+    Custom(String),
+}
+
+async fn resolve_socket_addr(url: &url::Url, ip_version: IpVersion) -> Result<SocketAddr, TunnelError> {
+    let host = url
+        .host_str()
+        .ok_or_else(|| TunnelError::InvalidAddr(url.to_string()))?;
+    let port = url
+        .port()
+        .ok_or_else(|| TunnelError::InvalidAddr(url.to_string()))?;
+    let addrs = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(TunnelError::IOError)?;
+    addrs
+        .into_iter()
+        .find(|addr| match ip_version {
+            IpVersion::V4 => addr.is_ipv4(),
+            IpVersion::V6 => addr.is_ipv6(),
+            IpVersion::Both => true,
+        })
+        .ok_or_else(|| TunnelError::NoDnsRecordFound(ip_version))
+}
 use crate::egress::egress_quality::{EgressQualityConfig, EgressQualityManager, SqmSample};
 use crate::egress::egress_inventory::EgressInventory;
 use crate::egress::transport_quality::rate::WireBitrate;
@@ -2894,9 +2920,21 @@ fn bind_udp(
     local: SocketAddr,
     dev: BindDev,
 ) -> Result<(SocketAddr, std::net::UdpSocket), TunnelError> {
-    // Reuse ET's device-aware bind: SO_BINDTODEVICE on Linux, IP_UNICAST_IF by
-    // interface index on Windows (so it survives the NIC's IP changing).
-    let sock: std::net::UdpSocket = bind::<std::net::UdpSocket>().addr(local).dev(dev).call()?;
+    let domain = if local.is_ipv4() {
+        socket2::Domain::IPV4
+    } else {
+        socket2::Domain::IPV6
+    };
+    let sock = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))
+        .map_err(TunnelError::IOError)?;
+    let bind_dev = match &dev {
+        BindDev::Disabled => None,
+        BindDev::Custom(name) => Some(name.as_str()),
+    };
+    crate::egress::platform::host_mp_platform()
+        .setup_udp_socket2(&sock, &local, bind_dev, None)
+        .map_err(TunnelError::IOError)?;
+    let sock: std::net::UdpSocket = sock.into();
     let addr = sock
         .local_addr()
         .map_err(|e| TunnelError::InternalError(format!("local_addr: {e}")))?;
@@ -3096,8 +3134,8 @@ pub(crate) async fn session_from_datagram_paths_with_config(
     let abort = ShutdownOnDrop(Some(session.clone()));
     let peer_remote = wait_for_session_ready(ready_rx, runtime.establishment_timeout).await?;
     abort.disarm();
-    let local_url = super::build_url_from_socket_addr(&local_addr.to_string(), "mpquic");
-    let resolved_remote = super::build_url_from_socket_addr(&peer_remote.to_string(), "mpquic");
+    let local_url = build_url_from_socket_addr(&local_addr.to_string(), "mpquic");
+    let resolved_remote = build_url_from_socket_addr(&peer_remote.to_string(), "mpquic");
     let info = TunnelInfo {
         tunnel_type: tunnel_type.to_owned(),
         local_addr: Some(local_url.into()),
@@ -3243,12 +3281,11 @@ impl MpQuicTunnelConnector {
     }
 }
 
-#[async_trait::async_trait]
-impl TunnelConnector for MpQuicTunnelConnector {
-    async fn connect(&mut self) -> Result<Box<dyn Tunnel>, TunnelError> {
+impl MpQuicTunnelConnector {
+    pub async fn connect(&mut self) -> Result<Box<dyn Tunnel>, TunnelError> {
         let remote = match self.resolved_addr {
             Some(addr) => addr,
-            None => SocketAddr::from_url(self.addr.clone(), self.ip_version).await?,
+            None => resolve_socket_addr(&self.addr, self.ip_version).await?,
         };
 
         // Bind one socket per requested path. v1: one subflow per selected NIC
@@ -3319,12 +3356,10 @@ impl TunnelConnector for MpQuicTunnelConnector {
 
         let info = TunnelInfo {
             tunnel_type: "mpquic".to_owned(),
-            local_addr: Some(
-                super::build_url_from_socket_addr(&local_addr.to_string(), "mpquic").into(),
-            ),
+            local_addr: Some(build_url_from_socket_addr(&local_addr.to_string(), "mpquic").into()),
             remote_addr: Some(self.addr.clone().into()),
             resolved_remote_addr: Some(
-                super::build_url_from_socket_addr(&remote.to_string(), "mpquic").into(),
+                build_url_from_socket_addr(&remote.to_string(), "mpquic").into(),
             ),
         };
         // MP_SQM_PLAN.md S1.4: this is a standalone connect (not routed
@@ -3339,19 +3374,19 @@ impl TunnelConnector for MpQuicTunnelConnector {
         ))
     }
 
-    fn remote_url(&self) -> url::Url {
+    pub fn remote_url(&self) -> url::Url {
         self.addr.clone()
     }
 
-    fn set_bind_addrs(&mut self, addrs: Vec<SocketAddr>) {
+    pub fn set_bind_addrs(&mut self, addrs: Vec<SocketAddr>) {
         self.bind_addrs = addrs;
     }
 
-    fn set_ip_version(&mut self, ip_version: IpVersion) {
+    pub fn set_ip_version(&mut self, ip_version: IpVersion) {
         self.ip_version = ip_version;
     }
 
-    fn set_resolved_addr(&mut self, addr: SocketAddr) {
+    pub fn set_resolved_addr(&mut self, addr: SocketAddr) {
         self.resolved_addr = Some(addr);
     }
 }
@@ -3428,10 +3463,9 @@ impl MpQuicTunnelListener {
     }
 }
 
-#[async_trait::async_trait]
-impl TunnelListener for MpQuicTunnelListener {
-    async fn listen(&mut self) -> Result<(), TunnelError> {
-        let bind: SocketAddr = SocketAddr::from_url(self.addr.clone(), IpVersion::Both).await?;
+impl MpQuicTunnelListener {
+    pub async fn listen(&mut self) -> Result<(), TunnelError> {
+        let bind: SocketAddr = resolve_socket_addr(&self.addr, IpVersion::Both).await?;
         // The server listens on a fixed address; device binding is only for the
         // connector's per-path egress selection, so keep it disabled here.
         let (local_addr, std_sock) = bind_udp(bind, BindDev::Disabled)?;
@@ -3446,7 +3480,7 @@ impl TunnelListener for MpQuicTunnelListener {
         Ok(())
     }
 
-    async fn accept(&mut self) -> Result<Box<dyn Tunnel>, TunnelError> {
+    pub async fn accept(&mut self) -> Result<Box<dyn Tunnel>, TunnelError> {
         // Spawn the single server driver lazily on the first accept(), taking
         // the socket bound in listen(). Keeping the driver out of listen() is
         // what lets a probe-then-drop listener release its port cleanly.
@@ -3489,7 +3523,7 @@ impl TunnelListener for MpQuicTunnelListener {
             tokio::spawn(async move {
                 if let Ok(Ok(peer_remote)) = ready_rx.await {
                     let peer_url =
-                        super::build_url_from_socket_addr(&peer_remote.to_string(), "mpquic");
+                        build_url_from_socket_addr(&peer_remote.to_string(), "mpquic");
                     let info = TunnelInfo {
                         tunnel_type: "mpquic".to_owned(),
                         local_addr: Some(listen_url.clone().into()),
@@ -3520,7 +3554,7 @@ impl TunnelListener for MpQuicTunnelListener {
             .ok_or_else(|| TunnelError::InternalError("mpquic accept channel closed".into()))
     }
 
-    fn local_url(&self) -> url::Url {
+    pub fn local_url(&self) -> url::Url {
         self.addr.clone()
     }
 }
@@ -3577,7 +3611,7 @@ mod tests {
     use crate::egress::transport_quality::rate::WireBitrate;
     use crate::egress::transport_quality::{EgressDirection, EgressScope};
     use crate::packet::ZCPacket;
-    use futures_util::{SinkExt, StreamExt};
+    use futures::{SinkExt, StreamExt};
     use sha2::{Digest, Sha256};
     use std::sync::{LazyLock, Mutex};
     use tokio::runtime::{Builder, Runtime};
@@ -8327,7 +8361,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     mod greybox {
         use super::*;
-        use crate::common::netns::NetNS;
+        use crate::egress::platform::MpNetNs as NetNS;
         use crate::tests::{create_netns, del_netns, get_host_veth_name};
         use crate::tunnel::mp_dataplane::TrafficClass;
         use std::net::IpAddr;

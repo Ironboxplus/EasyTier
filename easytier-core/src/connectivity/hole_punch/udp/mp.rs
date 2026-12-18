@@ -410,7 +410,12 @@ where
                 .resolve_udp_public_addr(virtual_socket.clone())
                 .await
                 .map_err(anyhow::Error::from)?;
-            (resolved.mapped_addr, resolved.port_mapping_lease)
+            (
+                resolved.mapped_addr,
+                resolved
+                    .port_mapping_lease
+                    .map(|lease| Arc::new(lease) as Arc<dyn Send + Sync>),
+            )
         } else {
             (
                 SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, local_addr.port())),
@@ -631,6 +636,7 @@ where
                 return Ok(Some(SendPunchPacketBothEasySymResponse {
                     is_busy: true,
                     base_mapped_addr: None,
+                    mp_accepted: true,
                 }));
             }
         }
@@ -726,6 +732,7 @@ where
         Ok(Some(SendPunchPacketBothEasySymResponse {
             is_busy: false,
             base_mapped_addr: Some(base_mapped_addr.into()),
+            mp_accepted: true,
         }))
     }
 }
@@ -821,7 +828,9 @@ where
         .await?;
     let resolved = runtime.resolve_udp_public_addr(local_socket.clone()).await?;
     let local_mapped_addr = resolved.mapped_addr;
-    let lifetime_guard = resolved.port_mapping_lease;
+    let lifetime_guard = resolved
+        .port_mapping_lease
+        .map(|lease| Arc::new(lease) as Arc<dyn Send + Sync>);
 
     let udp_array = UdpSocketArray::new_with_context(
         1,

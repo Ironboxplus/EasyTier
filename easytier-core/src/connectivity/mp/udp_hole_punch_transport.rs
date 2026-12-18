@@ -5,7 +5,7 @@ use tokio::net::UdpSocket;
 
 use crate::{
     config::PeerId,
-    peers::peer_manager::PeerManagerCore as PeerManager,
+    peers::{context::PeerContext as _, peer_manager::PeerManagerCore as PeerManager},
     tunnel::Tunnel,
 };
 

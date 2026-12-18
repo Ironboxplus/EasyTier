@@ -516,7 +516,7 @@ mod resolve_egress_scope_tests {
     //! the current/default namespace, read-only).
     use super::*;
     use crate::egress::egress_inventory::{EgressInventory, EgressInventoryConfig};
-    use crate::common::netns::NetNS;
+    use crate::egress::platform::MpNetNs as NetNS;
 
     #[tokio::test]
     async fn best_route_to_resolves_loopback_and_a_real_remote_to_different_scopes() {

@@ -467,29 +467,29 @@ impl EgressInventory {
 
         if let (Some(requested), Some(requested_ifindex)) =
             (requested_egress.as_ref(), requested_ifindex)
-            && native.output_ifindex != requested_ifindex
+            && native.ifindex != requested_ifindex
         {
             return Err(RouteError::EgressMismatch {
                 requested: requested.clone(),
                 requested_ifindex,
-                selected_ifindex: native.output_ifindex,
+                selected_ifindex: native.ifindex,
             });
         }
         let selected_egress = snapshot
             .interfaces
             .values()
-            .find(|interface| interface.runtime_ifindex == native.output_ifindex)
+            .find(|interface| interface.runtime_ifindex == native.ifindex)
             .map(|interface| interface.id.clone());
 
         Ok(RouteResolution {
             target,
             requested_egress,
             selected_egress,
-            output_ifindex: native.output_ifindex,
-            source: native.source,
-            gateway: native.gateway,
-            metric: native.metric,
-            table: native.table,
+            output_ifindex: native.ifindex,
+            source: native.source_ip,
+            gateway: native.next_hop,
+            metric: native.route_metric,
+            table: native.table_id,
             inventory_revision: snapshot.revision,
         })
     }

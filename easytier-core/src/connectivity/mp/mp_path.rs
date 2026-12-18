@@ -6,7 +6,7 @@ use std::{
 };
 
 use crate::{
-    common::egress_inventory::EgressSocketBinding,
+    egress::egress_inventory::EgressSocketBinding,
     tunnel::mpquic::{
         MpDatagramPath, PathKey, SharedUdpDatagramPath, SharedUnconnectedUdpDatagramPath, path_key,
     },
