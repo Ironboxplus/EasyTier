@@ -423,17 +423,12 @@ describe('RemoteManagement MP hot patch', () => {
       }
     }
     const api = runningApi(mpConfig())
-    let call = 0
-    api.get_network_info = vi.fn(async () => {
-      call += 1
-      if (call === 1) {
-        return { running: true, error_msg: '', mp_runtime: { peers: [], egress: [], sample_time_ms: 42 } }
-      }
-      if (call === 2) {
-        return undefined
-      }
-      return { running: false, error_msg: 'stopped' }
-    })
+    let nextResponse: any = {
+      running: true,
+      error_msg: '',
+      mp_runtime: { peers: [], egress: [], sample_time_ms: 42 },
+    }
+    api.get_network_info = vi.fn(async () => nextResponse)
     const wrapper = mountRunning(api)
     try {
       await settleFake()
@@ -442,12 +437,14 @@ describe('RemoteManagement MP hot patch', () => {
       expect((status.props('curNetworkInst') as any).detail.mp_runtime.sample_time_ms).toBe(42)
 
       // Next periodic poll returns undefined (transient read failure): must retain previous detail.
+      nextResponse = undefined
       await vi.advanceTimersByTimeAsync(1100)
       await settleFake()
       expect((status.props('curNetworkInst') as any).running).toBe(true)
       expect((status.props('curNetworkInst') as any).detail?.mp_runtime?.sample_time_ms).toBe(42)
 
       // Explicit running: false response updates state cleanly.
+      nextResponse = { running: false, error_msg: 'stopped' }
       await vi.advanceTimersByTimeAsync(1100)
       await settleFake()
       expect((status.props('curNetworkInst') as any).running).toBe(false)

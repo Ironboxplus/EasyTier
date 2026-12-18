@@ -229,7 +229,7 @@ def login(pg):
     pg.locator("#username").fill(args.user)
     pg.locator('input[type="password"]').first.fill(args.password)
     pg.locator('button[type="submit"]').click()
-    pg.wait_for_url("**/#/h/**", timeout=30000)
+    pg.wait_for_url("**/#/h*", timeout=30000)
 
 
 def shoot_status(pg, lang, width):
@@ -297,7 +297,7 @@ def run() -> None:
         page.locator("#username").fill(args.user)
         page.locator('input[type="password"]').first.fill(args.password)
         page.locator('button[type="submit"]').click()
-        page.wait_for_url("**/#/h/**", timeout=30000)
+        page.wait_for_url("**/#/h*", timeout=30000)
         check("login through the page", True)
 
         # ---- start the network through the web server (the page's own session)
