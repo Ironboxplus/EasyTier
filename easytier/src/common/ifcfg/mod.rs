@@ -403,6 +403,7 @@ impl InterfaceCounters {
 /// The counters of the interface `stable_id` names, or `None` where the
 /// platform gives none (Android, where apps may not query netlink) or the
 /// interface cannot be read.
+#[cfg(feature = "mpquic")]
 pub(crate) fn interface_counters(
     stable_id: &super::egress_inventory::EgressStableId,
 ) -> Option<InterfaceCounters> {
@@ -428,7 +429,7 @@ pub(crate) fn interface_counters(
 }
 
 /// `getifaddrs`' `AF_LINK` entry carries the interface's `if_data`.
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "mpquic", target_os = "macos"))]
 fn macos_link_counters(bsd_name: &str) -> Option<InterfaceCounters> {
     use nix::libc;
     let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
