@@ -9421,8 +9421,8 @@ mod tests {
 
     #[tokio::test]
     async fn replacing_session_demotes_non_primary_established_candidates_of_old_session() {
-        let mut client_manager = MpSessionManager::new(test_egress_quality_manager());
-        client_manager.set_local_peer_id(10);
+        let client_manager =
+            MpSessionManager::new(test_egress_quality_manager()).with_local_peer_id(10);
         let server_manager = MpSessionManager::new(test_egress_quality_manager());
 
         // Peer 20 (> local 10): client direction (is_server=false) is preferred over server (is_server=true).
@@ -9539,13 +9539,12 @@ mod tests {
             table.observe_measurements(
                 &key,
                 PathMeasurements {
-                    rtt_micros: srtt,
-                    windowed_min_rtt_micros: min_rtt,
+                    propagation_rtt_micros: min_rtt,
                     observed_local_addr: Some(std::net::SocketAddr::new(wan, 40000)),
                     ..Default::default()
                 },
             );
-            table.record_standby_health(&key, srtt, srtt, pto, now);
+            table.record_rtt(&key, srtt, srtt, pto, now);
         }
 
         manager.candidates.insert(9, Arc::new(Mutex::new(table)));
@@ -9553,7 +9552,9 @@ mod tests {
             9,
             MpOptimizationSnapshot {
                 active_paths: vec![k_slow, k_pto, k_queued],
-                ..Default::default()
+                targets: Vec::new(),
+                candidate_count: 3,
+                eligible_count: 3,
             },
         );
 
