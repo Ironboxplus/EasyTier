@@ -287,7 +287,7 @@ async fn current_ip_collection_does_not_reuse_stale_bind_address_after_handoff()
 
     let runtime = native_host_runtime();
     let ctx = SocketContext::default()
-        .with_net_namespace(Some(NetNamespace::new(namespace.name.clone())));
+        .with_netns(Some(NetNamespace::new(namespace.name.clone())));
     let bind_addr: SocketAddr = "198.51.100.10:0".parse().unwrap();
     let mut listener = TcpTunnelListener::new_with_bind(
         bind_addr,

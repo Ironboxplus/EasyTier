@@ -138,10 +138,8 @@ async fn global_ctx_with_inventory(namespace: &RealNetns) -> ArcGlobalCtx {
     )
     .await
     .expect("inventory start failed");
-    easytier::common::network::register_egress_inventory(
-        Some(namespace.name.clone()),
-        Arc::new(inventory),
-    );
+    easytier_core::egress::platform::host_mp_platform()
+        .register_egress_inventory(&Arc::new(inventory), Some(&namespace.name));
     global_ctx
 }
 
@@ -150,7 +148,7 @@ async fn listen_and_hold(namespace: &RealNetns, addr: &str) -> u16 {
     let runtime = native_host_runtime();
     let bind_addr: SocketAddr = format!("{addr}:0").parse().unwrap();
     let ctx = SocketContext::default()
-        .with_net_namespace(Some(NetNamespace::new(namespace.name.clone())));
+        .with_netns(Some(NetNamespace::new(namespace.name.clone())));
     let mut listener = TcpTunnelListener::new_with_bind(
         bind_addr,
         TcpBindOptions::default()
@@ -177,7 +175,7 @@ async fn connect_once(
 ) -> Result<Box<dyn Tunnel>, TunnelError> {
     let runtime = native_host_runtime();
     let ctx = SocketContext::default()
-        .with_net_namespace(Some(NetNamespace::new(namespace.name.clone())));
+        .with_netns(Some(NetNamespace::new(namespace.name.clone())));
     let dialer = TcpTunnelDialer::new(url.parse().unwrap(), runtime.clone(), runtime)
         .with_ip_version(IpVersion::V4)
         .with_bind(TcpBindOptions::default().with_context(ctx));

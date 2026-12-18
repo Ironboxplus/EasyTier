@@ -741,7 +741,7 @@ mod inventory_bridge {
 }
 
 #[cfg(feature = "mpquic")]
-pub(crate) fn register_egress_inventory(
+pub fn register_egress_inventory(
     inventory: &std::sync::Arc<easytier_core::egress::egress_inventory::EgressInventory>,
     netns_id: Option<u64>,
 ) {

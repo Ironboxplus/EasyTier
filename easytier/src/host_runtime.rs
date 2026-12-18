@@ -42,7 +42,7 @@ pub struct NativeHostRuntime {
 
 static NATIVE_HOST_RUNTIME: OnceLock<Arc<NativeHostRuntime>> = OnceLock::new();
 
-pub(crate) fn native_host_runtime() -> Arc<NativeHostRuntime> {
+pub fn native_host_runtime() -> Arc<NativeHostRuntime> {
     NATIVE_HOST_RUNTIME
         .get_or_init(|| {
             #[cfg(feature = "mpquic")]
