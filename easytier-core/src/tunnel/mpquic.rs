@@ -5909,6 +5909,142 @@ mod tests {
         .unwrap();
         assert_eq!(next_standby, due + STANDBY_HEARTBEAT_INTERVAL);
     }
+
+    #[test]
+    fn stream_aqm_uses_active_egress_rate_when_first_path_is_standby() {
+        RUNTIME.block_on(async {
+            let slow_scope = EgressScope {
+                stable_id: EgressStableId::Fallback {
+                    platform: std::env::consts::OS.to_string(),
+                    opaque: "bug8-slow-nic".to_string(),
+                },
+                direction: EgressDirection::Egress,
+                generation: 0,
+            };
+            let fast_scope = EgressScope {
+                stable_id: EgressStableId::Fallback {
+                    platform: std::env::consts::OS.to_string(),
+                    opaque: "bug8-fast-nic".to_string(),
+                },
+                direction: EgressDirection::Egress,
+                generation: 0,
+            };
+            let manager = EgressQualityManager::new(EgressQualityConfig::default());
+            // Slow primary NIC (25 KB/s) placed on standby; fast secondary NIC (400 KB/s) active.
+            manager
+                .handle_for(slow_scope.clone())
+                .set_budget(Some(WireBitrate(25_000 * 8)))
+                .unwrap();
+            manager
+                .handle_for(fast_scope.clone())
+                .set_budget(Some(WireBitrate(400_000 * 8)))
+                .unwrap();
+
+            let (c1, c1_addr, s1, s1_addr) = real_udp_path_pair().await;
+            let (c2, c2_addr, s2, s2_addr) = real_udp_path_pair().await;
+            let server_task = tokio::spawn(async move {
+                session_from_datagram_paths_with_config(
+                    true,
+                    vec![(s1, None)],
+                    c1_addr,
+                    format!("mpquic://{c1_addr}").parse().unwrap(),
+                    "mpquic",
+                    MpQuicSessionConfig::default(),
+                    EgressQualityManager::new(EgressQualityConfig::default()),
+                    None,
+                )
+                .await
+            });
+            let (client_tunnel, client_handle) = session_from_datagram_paths_with_config(
+                false,
+                vec![(c1, Some(slow_scope.clone()))],
+                s1_addr,
+                format!("mpquic://{s1_addr}").parse().unwrap(),
+                "mpquic",
+                MpQuicSessionConfig::default(),
+                manager.clone(),
+                None,
+            )
+            .await
+            .unwrap();
+            let (_client_rx, mut client_tx) = client_tunnel.split();
+            client_tx
+                .send(ZCPacket::new_with_payload(b"init"))
+                .await
+                .unwrap();
+            client_tx.flush().await.unwrap();
+            let (server_tunnel, server_handle) = server_task.await.unwrap().unwrap();
+            let (server_rx, _server_tx) = server_tunnel.split();
+
+            server_handle.add_path(s2, c2_addr, None).await.unwrap();
+            client_handle
+                .add_path(c2, s2_addr, Some(fast_scope.clone()))
+                .await
+                .unwrap();
+
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let paths = client_handle.path_telemetry().await.unwrap();
+                if paths
+                    .iter()
+                    .any(|p| p.local_addr == c2_addr && p.validation_state == tquic::PathState::Validated)
+                {
+                    break;
+                }
+                assert!(tokio::time::Instant::now() < deadline, "second path must validate");
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+
+            // Put slow path 1 on standby, keep fast path 2 active.
+            client_handle
+                .set_path_targets(vec![
+                    MpPathTarget {
+                        local_addr: c1_addr,
+                        remote_addr: s1_addr,
+                        rate: None,
+                        standby: true,
+                        probe_loss: false,
+                    },
+                    MpPathTarget {
+                        local_addr: c2_addr,
+                        remote_addr: s2_addr,
+                        rate: None,
+                        standby: false,
+                        probe_loss: false,
+                    },
+                ])
+                .await
+                .unwrap();
+
+            let slow_drops_before = cake_status(&manager.handle_for(slow_scope.clone()))
+                .map_or(0, |s| s.stream_aqm_drops + s.stream_overlimit_drops);
+            let drain_task = drain(server_rx);
+            let stop = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+            let sender_task = saturate(client_tx, stop);
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            let b0 = delivered_bytes(&server_handle, s2_addr).await;
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            let b1 = delivered_bytes(&server_handle, s2_addr).await;
+            let _ = sender_task.await;
+
+            let fast_rate = (b1 - b0) / 2;
+            let slow_drops_after = cake_status(&manager.handle_for(slow_scope.clone()))
+                .map_or(0, |s| s.stream_aqm_drops + s.stream_overlimit_drops);
+
+            assert_eq!(
+                slow_drops_after, slow_drops_before,
+                "standby first path's egress must not be charged stream-queue drops while active traffic uses path 2"
+            );
+            assert!(
+                fast_rate > 150_000,
+                "active fast egress (400 KB/s) must not be throttled by standby first path's AQM (got {fast_rate} B/s)"
+            );
+
+            client_handle.shutdown();
+            server_handle.shutdown();
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), drain_task).await;
+        });
+    }
     /// A datagram carrier whose traffic can be switched off in both
     /// directions, to black-hole one path of a session.
     struct SwitchedPath {

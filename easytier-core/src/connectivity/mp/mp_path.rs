@@ -1867,4 +1867,31 @@ mod tests {
         assert!((loss(&table) - (expected + (0.1 - expected) / 3.0)).abs() < 1e-9);
     }
 
+    #[test]
+    fn standby_health_recovers_immediately_when_latest_rtt_drops_below_hysteresis_threshold() {
+        let sp = spec();
+        let key = sp.key;
+        let mut table = MpCandidateTable::default();
+        let now = Instant::now();
+        table.upsert(sp, now);
+        table.set_state(&key, PathLifecycleState::AVAILABLE);
+
+        // High latest RTT (> 2s) immediately marks Slow.
+        table.record_standby_health(&key, 2_500_000, 2_500_000, 0, now);
+        assert_eq!(table.get(&key).unwrap().standby_health(), StandbyHealth::Slow);
+
+        // Between 1s and 2s while srtt is still > 2s: hysteresis holds Slow.
+        table.record_standby_health(&key, 2_800_000, 1_500_000, 0, now);
+        assert_eq!(table.get(&key).unwrap().standby_health(), StandbyHealth::Slow);
+
+        // A genuinely fast heartbeat (20ms <= 1s) must recover immediately without waiting
+        // for 1/8 EWMA srtt to decay over 30-60s.
+        table.record_standby_health(&key, 2_500_000, 20_000, 0, now);
+        assert_eq!(
+            table.get(&key).unwrap().standby_health(),
+            StandbyHealth::Normal,
+            "standby path with 20ms latest RTT must exit Slow immediately despite stale 2.5s srtt"
+        );
+    }
+
 }

@@ -9343,4 +9343,234 @@ mod tests {
         );
         drop(guards);
     }
+
+    #[tokio::test]
+    async fn refresh_path_telemetry_demotes_ghost_established_candidate_absent_from_complete_snapshot() {
+        let client_manager = MpSessionManager::new(test_egress_quality_manager());
+        let server_manager = MpSessionManager::new(test_egress_quality_manager());
+        let c_addr: std::net::SocketAddr = "127.0.0.1:42101".parse().unwrap();
+        let s_addr: std::net::SocketAddr = "127.0.0.2:42102".parse().unwrap();
+        let (c_path, s_path) = channel_path_pair(c_addr, s_addr);
+        let c_spec = path_spec(c_path, s_addr);
+        let live_key = c_spec.key;
+        let s_spec = path_spec(s_path, c_addr);
+
+        let server_task = tokio::spawn(async move {
+            server_manager
+                .offer_path_spec(
+                    8,
+                    true,
+                    s_spec,
+                    format!("mpquic://{c_addr}").parse().unwrap(),
+                    "mpquic",
+                )
+                .await
+        });
+        let OfferPathResult::NewTunnel(client_tunnel) = client_manager
+            .offer_path_spec(
+                7,
+                false,
+                c_spec,
+                format!("mpquic://{s_addr}").parse().unwrap(),
+                "mpquic",
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected new tunnel");
+        };
+        let (_rx, mut tx) = client_tunnel.split();
+        tx.send(crate::packet::ZCPacket::new_with_payload(b"ghost-check"))
+            .await
+            .unwrap();
+        tx.flush().await.unwrap();
+        let _server = server_task.await.unwrap().unwrap();
+
+        // Inject a stale Established ghost candidate that does NOT exist in the live TQUIC session.
+        let ghost_c: std::net::SocketAddr = "127.0.0.1:42199".parse().unwrap();
+        let ghost_s: std::net::SocketAddr = "127.0.0.2:42198".parse().unwrap();
+        let (ghost_path, _) = channel_path_pair(ghost_c, ghost_s);
+        let ghost_spec = path_spec(ghost_path, ghost_s);
+        let ghost_key = ghost_spec.key;
+        {
+            let slot = client_manager.candidates.get(&7).unwrap().clone();
+            let mut table = slot.lock().await;
+            table.upsert(
+                ghost_spec,
+                Instant::now() - std::time::Duration::from_secs(30),
+            );
+            table.set_state(&ghost_key, PathLifecycleState::AVAILABLE);
+        }
+
+        client_manager.refresh_path_telemetry(7).await.unwrap();
+
+        assert!(
+            client_manager
+                .candidate_state(7, &live_key)
+                .await
+                .is_some_and(|s| s.is_established()),
+            "real TQUIC path must remain established"
+        );
+        let ghost_state = client_manager.candidate_state(7, &ghost_key).await;
+        assert_eq!(
+            ghost_state,
+            Some(PathLifecycleState::Validating),
+            "ghost candidate absent from a complete TQUIC snapshot must be demoted to Validating (not left Established or abandoned as Dead)"
+        );
+    }
+
+    #[tokio::test]
+    async fn replacing_session_demotes_non_primary_established_candidates_of_old_session() {
+        let mut client_manager = MpSessionManager::new(test_egress_quality_manager());
+        client_manager.set_local_peer_id(10);
+        let server_manager = MpSessionManager::new(test_egress_quality_manager());
+
+        // Peer 20 (> local 10): client direction (is_server=false) is preferred over server (is_server=true).
+        let old_p1_l: std::net::SocketAddr = "127.0.0.1:42201".parse().unwrap();
+        let old_p1_r: std::net::SocketAddr = "127.0.0.2:42202".parse().unwrap();
+        let (old_p1, _) = channel_path_pair(old_p1_l, old_p1_r);
+        let old_spec1 = path_spec(old_p1, old_p1_r);
+        let old_key1 = old_spec1.key;
+
+        let old_p2_l: std::net::SocketAddr = "127.0.0.1:42203".parse().unwrap();
+        let old_p2_r: std::net::SocketAddr = "127.0.0.2:42204".parse().unwrap();
+        let (old_p2, _) = channel_path_pair(old_p2_l, old_p2_r);
+        let old_spec2 = path_spec(old_p2, old_p2_r);
+        let old_key2 = old_spec2.key;
+
+        let (old_handle, _old_guard) = MpSessionHandle::unanswered_for_test();
+        let mut table = MpCandidateTable::default();
+        table.upsert(old_spec1, Instant::now());
+        table.set_state(&old_key1, PathLifecycleState::AVAILABLE);
+        table.upsert(old_spec2, Instant::now());
+        table.set_state(&old_key2, PathLifecycleState::AVAILABLE);
+        client_manager
+            .candidates
+            .insert(20, Arc::new(Mutex::new(table)));
+        client_manager.primary_keys.insert(20, old_key1);
+        client_manager.sessions.insert(
+            20,
+            Arc::new(Mutex::new(Some(Session {
+                handle: old_handle,
+                congestion_control: CongestionControlProfile::EngineDefault,
+                is_server: true, // non-preferred for local_peer_id 10 < 20
+            }))),
+        );
+
+        let new_l: std::net::SocketAddr = "127.0.0.1:42211".parse().unwrap();
+        let new_r: std::net::SocketAddr = "127.0.0.2:42212".parse().unwrap();
+        let (new_c, new_s) = channel_path_pair(new_l, new_r);
+        let new_c_spec = path_spec(new_c, new_r);
+        let new_s_spec = path_spec(new_s, new_l);
+
+        let server_task = tokio::spawn(async move {
+            server_manager
+                .offer_path_spec(
+                    10,
+                    true,
+                    new_s_spec,
+                    format!("mpquic://{new_l}").parse().unwrap(),
+                    "mpquic",
+                )
+                .await
+        });
+        let OfferPathResult::NewTunnel(new_tunnel) = client_manager
+            .offer_path_spec(
+                20,
+                false, // preferred direction replaces the non-preferred session
+                new_c_spec,
+                format!("mpquic://{new_r}").parse().unwrap(),
+                "mpquic",
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("preferred direction must replace old session");
+        };
+        let (_rx, mut tx) = new_tunnel.split();
+        tx.send(crate::packet::ZCPacket::new_with_payload(b"replace"))
+            .await
+            .unwrap();
+        tx.flush().await.unwrap();
+        let _ = server_task.await.unwrap().unwrap();
+
+        assert!(
+            !client_manager
+                .candidate_state(20, &old_key2)
+                .await
+                .is_some_and(|s| s.is_established()),
+            "non-primary established candidate from the replaced session must be demoted so it does not linger as a ghost"
+        );
+    }
+
+    #[tokio::test]
+    async fn punch_wan_summary_does_not_treat_high_base_rtt_or_pto_incumbent_as_clean_cover() {
+        let manager = MpSessionManager::new(test_egress_quality_manager());
+        let wan_slow: std::net::IpAddr = "198.51.100.10".parse().unwrap();
+        let wan_pto: std::net::IpAddr = "198.51.100.11".parse().unwrap();
+        let wan_queued_ok: std::net::IpAddr = "198.51.100.12".parse().unwrap();
+
+        let make_direct = |port: u16| {
+            let local: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+            let remote: std::net::SocketAddr = format!("127.0.0.2:{}", port + 1).parse().unwrap();
+            let (p, _) = channel_path_pair(local, remote);
+            let mut s = path_spec(p, remote);
+            s.carrier_kind = CarrierKind::UdpPunch;
+            s
+        };
+        let s_slow = make_direct(42301);
+        let k_slow = s_slow.key;
+        let s_pto = make_direct(42311);
+        let k_pto = s_pto.key;
+        let s_queued = make_direct(42321);
+        let k_queued = s_queued.key;
+
+        let now = Instant::now();
+        let mut table = MpCandidateTable::default();
+        for (sp, key, wan, min_rtt, srtt, pto) in [
+            (s_slow, k_slow, wan_slow, 2_500_000u64, 2_600_000u64, 0u64),
+            (s_pto, k_pto, wan_pto, 20_000u64, 30_000u64, 2u64),
+            // Low propagation RTT (20ms) with high srtt (2.5s due to self-queueing under load) & 0 PTO:
+            // must STILL cover its WAN so full-load queueing does not trigger spurious FakeTCP punches.
+            (s_queued, k_queued, wan_queued_ok, 20_000u64, 2_500_000u64, 0u64),
+        ] {
+            table.upsert(sp, now);
+            table.set_state(&key, PathLifecycleState::AVAILABLE);
+            table.observe_measurements(
+                &key,
+                PathMeasurements {
+                    rtt_micros: srtt,
+                    windowed_min_rtt_micros: min_rtt,
+                    observed_local_addr: Some(std::net::SocketAddr::new(wan, 40000)),
+                    ..Default::default()
+                },
+            );
+            table.record_standby_health(&key, srtt, srtt, pto, now);
+        }
+
+        manager.candidates.insert(9, Arc::new(Mutex::new(table)));
+        manager.optimization_snapshots.insert(
+            9,
+            MpOptimizationSnapshot {
+                active_paths: vec![k_slow, k_pto, k_queued],
+                ..Default::default()
+            },
+        );
+
+        let summary = manager
+            .punch_wan_summary(9, CarrierKind::FakeTcpPunch)
+            .await;
+        assert!(
+            !summary.wans.contains(&wan_slow),
+            "incumbent with >2s propagation RTT must not block other-carrier punching on {wan_slow}"
+        );
+        assert!(
+            !summary.wans.contains(&wan_pto),
+            "incumbent with consecutive PTOs must not block other-carrier punching on {wan_pto}"
+        );
+        assert!(
+            summary.wans.contains(&wan_queued_ok),
+            "healthy incumbent with low propagation RTT under queueing load must still cover {wan_queued_ok}"
+        );
+    }
 }

@@ -135,7 +135,7 @@ const narrow = computed(() => W.value < 560)
 // Too narrow for a rate beside the pill on the same line (the status drawer on a phone): the lanes
 // move apart, the send lane above the pill and the receive lane below it.
 const tight = computed(() => W.value < 400)
-const PORT = computed(() => (narrow.value ? 58 : 108))
+const PORT = computed(() => (W.value < 260 ? 44 : narrow.value ? 58 : 108))
 const XL = computed(() => PORT.value)
 const XR = computed(() => W.value - PORT.value)
 const CX = computed(() => W.value / 2)
