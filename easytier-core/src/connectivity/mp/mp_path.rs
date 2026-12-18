@@ -124,10 +124,10 @@ impl ResourceGroupId {
     }
 }
 
-#[derive(Clone)]
+        #[derive(Clone)]
 pub(crate) struct MpPathSpec {
     pub(crate) key: PathKey,
-    pub(crate) carrier: Arc<dyn MpDatagramPath>,
+    pub(crate) carrier: Option<Arc<dyn MpDatagramPath>>,
     /// Immutable transport-derived resource identities. Runtime resource-group
     /// edits rebuild the effective resources from these bases, so removing or
     /// replacing a group never leaves a path stuck in its former group.
@@ -222,7 +222,7 @@ impl MpPathSpec {
             .then(|| local_resource.clone());
         Self {
             key,
-            carrier,
+            carrier: Some(carrier),
             base_local_resource: local_resource.clone(),
             local_resource,
             egress_resource,
@@ -616,7 +616,11 @@ pub(crate) struct MpCandidateTable {
 }
 
 impl MpCandidateTable {
-    pub(crate) fn upsert(&mut self, spec: MpPathSpec, now: Instant) -> &mut PathCandidate {
+    pub(crate) fn upsert(&mut self, mut spec: MpPathSpec, now: Instant) -> &mut PathCandidate {
+        // The candidate table retains only path metadata, never a strong
+        // reference to the carrier: carrier lifetime is owned exclusively by
+        // the live TQUIC driver so retiring a path drops its carrier promptly.
+        spec.carrier = None;
         let key = spec.key;
         match self.entries.entry(key) {
             Entry::Occupied(entry) => {
@@ -1341,6 +1345,8 @@ mod tests {
         loop {
             match paths[0]
                 .carrier
+                .as_ref()
+                .expect("carrier present")
                 .try_send_to(b"reply-after-learn", receiver.local_addr().unwrap())
             {
                 Ok(_) => break,
@@ -1360,7 +1366,13 @@ mod tests {
             .await
             .unwrap();
         let mut inbound = [0u8; 64];
-        let (n, remote) = paths[0].carrier.recv_from(&mut inbound).await.unwrap();
+        let (n, remote) = paths[0]
+            .carrier
+            .as_ref()
+            .expect("carrier present")
+            .recv_from(&mut inbound)
+            .await
+            .unwrap();
         assert_eq!(&inbound[..n], b"first-initial");
         assert_eq!(remote, receiver.local_addr().unwrap());
     }

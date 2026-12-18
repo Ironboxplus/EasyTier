@@ -286,7 +286,10 @@ impl PeerManagerCore {
                         {
                             Ok(OfferPathResult::NewTunnel(tunnel)) => {
                                 if tunnel_tx.send(tunnel).await.is_err() {
-                                    transport.retire_path(&admission_for_attach.identity);
+                                    transport.retire_path_generation(
+                                        &admission_for_attach.identity,
+                                        admission_for_attach.generation,
+                                    );
                                 }
                             }
                             Ok(OfferPathResult::PathAdded) => {}
@@ -298,7 +301,10 @@ impl PeerManagerCore {
                                         admission_for_attach.identity.first_hop_peer_id,
                                     "failed to attach relay MP carrier to TQUIC session"
                                 );
-                                transport.retire_path(&admission_for_attach.identity);
+                                transport.retire_path_generation(
+                                    &admission_for_attach.identity,
+                                    admission_for_attach.generation,
+                                );
                             }
                         }
                     });
@@ -965,10 +971,12 @@ impl PeerManagerCore {
                     }
                     Ok(PeerContextEvent::PeerConnRemoved) => {
                         route_generation.fetch_add(1, Ordering::Relaxed);
+                        transport.prune_dead_paths();
                         continue;
                     }
                     Ok(PeerContextEvent::PeerRemoved(peer_id)) => {
                         route_generation.fetch_add(1, Ordering::Relaxed);
+                        transport.prune_dead_paths();
                         peer_id
                     }
                     Ok(_) => continue,

@@ -2241,7 +2241,9 @@ impl MpSessionManager {
         // govern it under a real `EgressScope` (the one its egress sampling
         // and per-NIC limits use) instead of `EgressStableId::Fallback`.
         let nic_scope = Self::path_nic_scope(&spec, &*self.resolved_egress_routes.lock().await);
-        let path = spec.carrier;
+        let path = spec
+            .carrier
+            .ok_or_else(|| TunnelError::InternalError("MP path spec missing carrier".into()))?;
         let slot = self
             .sessions
             .entry(peer_id)
@@ -2250,17 +2252,32 @@ impl MpSessionManager {
         // An offer arriving restarts the empty slot's grace period.
         self.empty_since.remove(&peer_id);
         let preferred = self.direction_preferred(peer_id, is_server);
-        if let Some((handle, current_is_server)) = Self::session_direction(&slot).await {
-            // Only the preferred direction replaces a session of the other
+        let (live_session, cleared_closed) = self.live_session_direction(peer_id, &slot).await;
+        if let Some((handle, current_is_server)) = live_session {
+            // Only the preferred direction replaces a live session of the other
             // one, and only by finishing its own handshake (below).
-            if handle.is_closed() || !preferred || self.direction_preferred(peer_id, current_is_server) {
+            if !preferred || self.direction_preferred(peer_id, current_is_server) {
                 if already_tracked {
                     tracing::debug!(peer_id, ?key, "MP path offer for a tracked candidate; carrier not added");
                     return Ok(OfferPathResult::PathAdded);
                 }
-                return self.add_path_to_session(peer_id, &slot, handle, &candidate_slot, &key, path, remote, nic_scope)
+                return self
+                    .add_path_to_session(
+                        peer_id,
+                        &slot,
+                        handle,
+                        &candidate_slot,
+                        &key,
+                        path,
+                        remote,
+                        nic_scope,
+                    )
                     .await;
             }
+        } else if cleared_closed && already_tracked {
+            // The candidate was tracked under a session that has since closed;
+            // reset it into validation for the fresh session handshake below.
+            candidate_slot.lock().await.begin_validation(&key);
         }
 
         // No usable session yet. The handshake below can take the whole
@@ -2368,17 +2385,37 @@ impl MpSessionManager {
         self.local_peer_id != 0 && (self.local_peer_id < peer_id) != is_server
     }
 
-    async fn session_direction(slot: &SessionSlot) -> Option<(MpSessionHandle, bool)> {
-        slot.lock()
-            .await
+    /// Returns the live session handle + direction for `slot`, atomically
+    /// clearing a closed session (and its primary-key/fingerprint metadata)
+    /// under the `slot` lock so a subsequent offer establishes a fresh session.
+    async fn live_session_direction(
+        &self,
+        peer_id: PeerId,
+        slot: &SessionSlot,
+    ) -> (Option<(MpSessionHandle, bool)>, bool) {
+        let mut session = slot.lock().await;
+        if session
             .as_ref()
-            .map(|session| (session.handle.clone(), session.is_server))
+            .is_some_and(|current| current.handle.is_closed())
+        {
+            *session = None;
+            self.primary_keys.remove(&peer_id);
+            self.session_fingerprints.remove(&peer_id);
+            return (None, true);
+        }
+        (
+            session
+                .as_ref()
+                .map(|session| (session.handle.clone(), session.is_server)),
+            false,
+        )
     }
 
     async fn session_handle(slot: &SessionSlot) -> Option<MpSessionHandle> {
         slot.lock()
             .await
             .as_ref()
+            .filter(|session| !session.handle.is_closed())
             .map(|session| session.handle.clone())
     }
 
@@ -2458,6 +2495,8 @@ impl MpSessionManager {
                     .is_some_and(|current| current.handle.same_session(&handle))
                 {
                     *session = None;
+                    self.primary_keys.remove(&peer_id);
+                    self.session_fingerprints.remove(&peer_id);
                 }
             }
             candidate_slot.lock().await.record_validation(key, false);
@@ -3228,12 +3267,14 @@ impl MpSessionManager {
             .iter()
             .map(|entry| (*entry.key(), entry.value().clone()))
             .collect::<Vec<_>>();
-        let mut closed_peers = Vec::new();
+        let mut closed_peers: Vec<(PeerId, SessionSlot, Option<MpSessionHandle>)> = Vec::new();
         let now = Instant::now();
         for (peer_id, slot) in sessions {
             let session = slot.lock().await;
             match session.as_ref() {
-                Some(session) if session.handle.is_closed() => closed_peers.push(peer_id),
+                Some(session) if session.handle.is_closed() => {
+                    closed_peers.push((peer_id, slot.clone(), Some(session.handle.clone())));
+                }
                 Some(_) => {
                     self.empty_since.remove(&peer_id);
                 }
@@ -3251,21 +3292,48 @@ impl MpSessionManager {
                     }
                     let since = *self.empty_since.entry(peer_id).or_insert(now);
                     if now.saturating_duration_since(since) >= EMPTY_SESSION_GRACE {
-                        closed_peers.push(peer_id);
+                        closed_peers.push((peer_id, slot.clone(), None));
                     }
                 }
             }
         }
 
-        for peer_id in &closed_peers {
-            self.empty_since.remove(peer_id);
-            self.sessions.remove(peer_id);
-            self.candidates.remove(peer_id);
-            self.optimization_snapshots.remove(peer_id);
+        let mut reaped = 0usize;
+        for (peer_id, slot, expected_closed) in closed_peers {
+            let mut session = slot.lock().await;
+            let still_current_slot = self
+                .sessions
+                .get(&peer_id)
+                .is_some_and(|current| Arc::ptr_eq(current.value(), &slot));
+            if !still_current_slot {
+                continue;
+            }
+            let still_reapable = match (&expected_closed, session.as_ref()) {
+                (Some(expected), Some(current)) => {
+                    current.handle.same_session(expected) && current.handle.is_closed()
+                }
+                (None, None) => !self
+                    .establishing
+                    .get(&peer_id)
+                    .is_some_and(|e| e.in_progress()),
+                _ => false,
+            };
+            if !still_reapable {
+                continue;
+            }
+            *session = None;
+            self.primary_keys.remove(&peer_id);
+            self.session_fingerprints.remove(&peer_id);
+            self.empty_since.remove(&peer_id);
+            self.sessions
+                .remove_if(&peer_id, |_, current| Arc::ptr_eq(current, &slot));
+            self.candidates.remove(&peer_id);
+            self.optimization_snapshots.remove(&peer_id);
             self.manual_paths
-                .retain(|_, tracked| tracked.peer_id != *peer_id);
+                .retain(|_, tracked| tracked.peer_id != peer_id);
+            reaped += 1;
             tracing::info!(
-                peer_id = *peer_id,
+                peer_id,
                 "reaped closed MP session and removed its candidate table"
             );
         }
@@ -3274,7 +3342,7 @@ impl MpSessionManager {
         // reclaimed here, on the same reap cadence as managed sessions.
         self.standalone_sessions
             .retain(|_, (handle, _congestion_control)| !handle.is_closed());
-        closed_peers.len()
+        reaped
     }
 
     async fn prune_failed_and_stale_candidates(&self) -> usize {

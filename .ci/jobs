@@ -1,1 +1,1 @@
-test
+tquic test blackbox:s32_relay_then_punch blackbox:s32_relay_beside_punch blackbox:s40_relay_failover_empty_peer blackbox:s50_slow_standby blackbox:s51_punch_other_carrier blackbox:s47_mixed_fork_versions

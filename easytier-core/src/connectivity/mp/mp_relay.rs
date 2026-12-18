@@ -8,7 +8,7 @@ use std::{
     io,
     net::{Ipv6Addr, SocketAddr, SocketAddrV6},
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -286,9 +286,16 @@ struct RelayNextHopDatagramPath {
 
 #[derive(Clone)]
 struct RelayInboundPath {
-    carrier: Arc<RelayNextHopDatagramPath>,
+    carrier: Weak<RelayNextHopDatagramPath>,
     inbound_tx: mpsc::Sender<RelayInbound>,
+    generation: u64,
     egress_first_hop_peer_id: PeerId,
+}
+
+impl RelayInboundPath {
+    fn is_alive(&self) -> bool {
+        !self.inbound_tx.is_closed() && self.carrier.strong_count() > 0
+    }
 }
 
 /// Admission result for a relay packet that reached its final EasyTier peer.
@@ -300,6 +307,7 @@ pub(crate) struct RelayInboundAdmission {
     pub(crate) source_peer_id: PeerId,
     pub(crate) egress_first_hop_peer_id: PeerId,
     pub(crate) carrier: Arc<dyn MpDatagramPath>,
+    pub(crate) generation: u64,
     pub(crate) created: bool,
 }
 
@@ -307,6 +315,7 @@ pub(crate) struct RelayInboundAdmission {
 pub(crate) struct RelayNextHopTransport {
     outbound_tx: mpsc::Sender<RelayDatagram>,
     inbound_paths: DashMap<RelayPathIdentity, RelayInboundPath>,
+    next_generation: AtomicU64,
     /// Datagrams `deliver_inbound` dropped into full queues so far.
     inbound_full_drops: AtomicU64,
 }
@@ -318,6 +327,7 @@ impl RelayNextHopTransport {
             Arc::new(Self {
                 outbound_tx,
                 inbound_paths: DashMap::new(),
+                next_generation: AtomicU64::new(1),
                 inbound_full_drops: AtomicU64::new(0),
             }),
             outbound_rx,
@@ -325,9 +335,7 @@ impl RelayNextHopTransport {
     }
 
     pub(crate) fn open_source_path(&self, identity: RelayPathIdentity) -> Arc<dyn MpDatagramPath> {
-        self.get_or_create_path(identity, identity.first_hop_peer_id)
-            .0
-            .carrier
+        self.get_or_create_path(identity, identity.first_hop_peer_id).0
     }
 
     pub(crate) async fn prepare_inbound(
@@ -348,13 +356,15 @@ impl RelayNextHopTransport {
                 "relay MP datagram does not match its destination-side path identity",
             ));
         }
-        let (path, created) = self.get_or_create_path(identity, egress_first_hop_peer_id);
-        tracing::debug!(?identity, created, egress_first_hop_peer_id, "relay MP inbound admission");
+        let (carrier, generation, created) =
+            self.get_or_create_path(identity, egress_first_hop_peer_id);
+        tracing::debug!(?identity, generation, created, egress_first_hop_peer_id, "relay MP inbound admission");
         Ok(RelayInboundAdmission {
             identity,
             source_peer_id: datagram.source_peer_id,
             egress_first_hop_peer_id,
-            carrier: path.carrier,
+            carrier,
+            generation,
             created,
         })
     }
@@ -407,15 +417,32 @@ impl RelayNextHopTransport {
                 }
                 Ok(())
             }
-            Err(mpsc::error::TrySendError::Closed(_)) => Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "relay MP inbound carrier has stopped",
-            )),
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                self.inbound_paths
+                    .remove_if(&identity, |_, entry| entry.inbound_tx.same_channel(&inbound_tx));
+                Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "relay MP inbound carrier has stopped",
+                ))
+            }
         }
     }
 
     pub(crate) fn retire_path(&self, identity: &RelayPathIdentity) {
         self.inbound_paths.remove(identity);
+    }
+
+    /// Retire `identity` only if the table still holds `generation`, so a
+    /// stale attach failure can never evict a newer path for the same identity.
+    pub(crate) fn retire_path_generation(&self, identity: &RelayPathIdentity, generation: u64) {
+        self.inbound_paths
+            .remove_if(identity, |_, entry| entry.generation == generation);
+    }
+
+    /// Reclaim entries whose carrier has been dropped or whose receive channel
+    /// has closed, without mutating the map inside any `Drop` implementation.
+    pub(crate) fn prune_dead_paths(&self) {
+        self.inbound_paths.retain(|_, entry| entry.is_alive());
     }
 
     /// Drop every local bridge entry when relay-next-hop is disabled at
@@ -443,7 +470,8 @@ impl RelayNextHopTransport {
         self.inbound_paths
             .iter()
             .filter_map(|entry| {
-                (entry.value().egress_first_hop_peer_id == first_hop_peer_id)
+                (entry.value().is_alive()
+                    && entry.value().egress_first_hop_peer_id == first_hop_peer_id)
                     .then_some(*entry.key())
             })
             .collect()
@@ -453,22 +481,44 @@ impl RelayNextHopTransport {
         &self,
         identity: RelayPathIdentity,
         egress_first_hop_peer_id: PeerId,
-    ) -> (RelayInboundPath, bool) {
+    ) -> (Arc<RelayNextHopDatagramPath>, u64, bool) {
         match self.inbound_paths.entry(identity) {
-            Entry::Occupied(entry) => (entry.get().clone(), false),
-            Entry::Vacant(entry) => {
+            Entry::Occupied(mut entry) => {
+                if entry.get().is_alive()
+                    && let Some(carrier) = entry.get().carrier.upgrade()
+                {
+                    return (carrier, entry.get().generation, false);
+                }
+                let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
                 let (carrier, inbound_tx) = RelayNextHopDatagramPath::new_with_outbound(
                     identity,
                     egress_first_hop_peer_id,
                     self.outbound_tx.clone(),
                 );
-                let path = RelayInboundPath {
-                    carrier: Arc::new(carrier),
+                let carrier = Arc::new(carrier);
+                entry.insert(RelayInboundPath {
+                    carrier: Arc::downgrade(&carrier),
                     inbound_tx,
+                    generation,
                     egress_first_hop_peer_id,
-                };
-                entry.insert(path.clone());
-                (path, true)
+                });
+                (carrier, generation, true)
+            }
+            Entry::Vacant(entry) => {
+                let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+                let (carrier, inbound_tx) = RelayNextHopDatagramPath::new_with_outbound(
+                    identity,
+                    egress_first_hop_peer_id,
+                    self.outbound_tx.clone(),
+                );
+                let carrier = Arc::new(carrier);
+                entry.insert(RelayInboundPath {
+                    carrier: Arc::downgrade(&carrier),
+                    inbound_tx,
+                    generation,
+                    egress_first_hop_peer_id,
+                });
+                (carrier, generation, true)
             }
         }
     }

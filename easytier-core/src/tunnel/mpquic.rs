@@ -207,12 +207,6 @@ fn removal_takes_last_usable_path(
 /// (paused, excluded, not pinned) must still work when it is needed again.
 const PATH_KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
 
-/// How often the driver checks for paths whose keep-alive is due. Silence is
-/// measured against `PATH_KEEPALIVE_INTERVAL`, so checking every interval would
-/// PING after up to two of them; at this period a PING follows within a second
-/// of the silence reaching the interval.
-const PATH_KEEPALIVE_CHECK: std::time::Duration = std::time::Duration::from_secs(1);
-
 /// ET: how often a path flagged for loss probes (`MpPathTarget::probe_loss`)
 /// gets a PING. A PING is ack-eliciting, so each one is a data packet of the
 /// path's loss count (`tquic::PathStats::sent_data_count`), and 64 of them, a
@@ -304,14 +298,54 @@ fn heartbeat_standby_paths(
     }
 }
 
-/// PING the paths [`paths_to_keep_alive`] picks; `last_ping` is when this end
-/// last sent each path a keep-alive PING, kept to the paths in `path_specs`.
+/// Earliest instant at which either an idle-path keep-alive PING or a standby
+/// heartbeat PING becomes due, shared with [`paths_to_keep_alive`] and
+/// [`standby_heartbeats_due`] so the driver wakes accurately without a 1 s
+/// polling loop.
+fn next_keepalive_due(
+    paths: &[((SocketAddr, SocketAddr), PathHealth)],
+    keepalive_interval: std::time::Duration,
+    keepalive_last_ping: &HashMap<(SocketAddr, SocketAddr), Instant>,
+    standby: &[(SocketAddr, SocketAddr)],
+    standby_interval: std::time::Duration,
+    heartbeat_last_ping: &HashMap<(SocketAddr, SocketAddr), Instant>,
+    now: Instant,
+) -> Option<Instant> {
+    let mut earliest: Option<Instant> = None;
+    let mut consider = |at: Instant| {
+        earliest = Some(earliest.map_or(at, |cur| cur.min(at)));
+    };
+    for &(spec, health) in paths {
+        if let PathHealth::Validated { idle } = health {
+            let idle_due = if idle >= keepalive_interval {
+                now
+            } else {
+                now + (keepalive_interval - idle)
+            };
+            let ping_due = keepalive_last_ping
+                .get(&spec)
+                .map_or(now, |at| *at + keepalive_interval);
+            consider(idle_due.max(ping_due));
+        }
+    }
+    for spec in standby {
+        let due = heartbeat_last_ping
+            .get(spec)
+            .map_or(now, |at| *at + standby_interval);
+        consider(due);
+    }
+    earliest
+}
+
+/// PING the paths [`paths_to_keep_alive`] picks; `last_ping` is kept to the
+/// paths in `path_specs`. Returns the computed [`PathHealth`] so callers can
+/// immediately compute [`next_keepalive_due`] without querying TQUIC twice.
 fn keepalive_idle_paths(
     conn: &mut tquic::Connection,
     path_specs: &[(SocketAddr, SocketAddr)],
     last_ping: &mut HashMap<(SocketAddr, SocketAddr), Instant>,
     now: Instant,
-) {
+) -> Vec<((SocketAddr, SocketAddr), PathHealth)> {
     last_ping.retain(|spec, _| path_specs.contains(spec));
     let health = path_health(conn, path_specs);
     for spec in paths_to_keep_alive(&health, PATH_KEEPALIVE_INTERVAL, last_ping, now) {
@@ -319,6 +353,7 @@ fn keepalive_idle_paths(
         let _ = conn.ping(Some(tquic::FourTuple { local, remote }));
         last_ping.insert(spec, now);
     }
+    health
 }
 
 /// What the driver can tell about one of its paths by looking at it.
@@ -479,6 +514,38 @@ fn retired_by_path_events(
     retire
 }
 
+/// RAII guard for path receiver tasks in `drive()`: guarantees every exit
+/// path (normal break, `return Ok(())`, `?`, cancellation) aborts all active
+/// `recv_tasks` so their `Arc<dyn MpDatagramPath>` references drop immediately.
+struct RecvTasksGuard(HashMap<CarrierId, tokio::task::JoinHandle<()>>);
+
+impl RecvTasksGuard {
+    fn new() -> Self {
+        Self(HashMap::new())
+    }
+}
+
+impl std::ops::Deref for RecvTasksGuard {
+    type Target = HashMap<CarrierId, tokio::task::JoinHandle<()>>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for RecvTasksGuard {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for RecvTasksGuard {
+    fn drop(&mut self) {
+        for (_, task) in self.0.drain() {
+            task.abort();
+        }
+    }
+}
+
 /// Forget a path spec: abandon its path (a no-op if TQUIC no longer has it),
 /// drop it from the driver's lists and registry, and report it down.
 fn retire_path_spec(
@@ -486,6 +553,7 @@ fn retire_path_spec(
     conn: &mut tquic::Connection,
     path_specs: &mut Vec<(SocketAddr, SocketAddr)>,
     path_registry: &RwLock<MpPathRegistry>,
+    path_by_local: &mut HashMap<SocketAddr, Arc<dyn MpDatagramPath>>,
     recv_tasks: &mut HashMap<CarrierId, tokio::task::JoinHandle<()>>,
     pending_path_events: &mut VecDeque<MpPathEvent>,
 ) -> anyhow::Result<()> {
@@ -498,7 +566,7 @@ fn retire_path_spec(
         .map_err(|_| anyhow::anyhow!("MP path registry poisoned"))?
         .key_for_addresses(local, remote);
     if let Some(key) = key {
-        unregister_path(key, path_registry, recv_tasks)?;
+        unregister_path(key, path_registry, path_by_local, recv_tasks)?;
         pending_path_events.push_back(MpPathEvent::Down(key));
     }
     Ok(())
@@ -1779,13 +1847,10 @@ async fn drive(cfg: DriverCfg) -> anyhow::Result<()> {
     let (path_event_tx, mut path_event_rx) = mpsc::unbounded_channel();
     let mut pending_path_events = VecDeque::new();
     let mut registry = MpPathRegistry::new(egress_quality);
-    let mut recv_tasks = HashMap::new();
-    // MP_SQM_PLAN.md S1.3 (remainder): retained so a server driver can
-    // rescope its primary path once it learns the real peer address (see
-    // the `is_server && peer_remote.is_none()` branch below) --
-    // `GovernedCarrier` deliberately exposes no way to get the raw carrier
-    // back out once registered, so the only clone of it is the one taken
-    // here, before that happens.
+    let mut recv_tasks = RecvTasksGuard::new();
+    // MP_SQM_PLAN.md S1.3 (remainder): retained only on the server until it
+    // learns the real peer address and rescopes its primary path, then cleared
+    // so retired carriers never retain a stray strong reference.
     let mut path_by_local: HashMap<SocketAddr, Arc<dyn MpDatagramPath>> = HashMap::new();
     for (path, nic_scope) in paths {
         // Only the first path gets the connector's up-front resolution
@@ -1796,7 +1861,9 @@ async fn drive(cfg: DriverCfg) -> anyhow::Result<()> {
         let key = registry
             .register(path.clone(), remote, nic_scope, resolved_route)
             .map_err(anyhow::Error::msg)?;
-        path_by_local.insert(key.local_addr, path.clone());
+        if is_server {
+            path_by_local.insert(key.local_addr, path.clone());
+        }
         recv_tasks
             .entry(key.carrier_id)
             .or_insert_with(|| spawn_path_receiver(path, dgram_tx.clone(), path_event_tx.clone()));
@@ -1928,7 +1995,6 @@ async fn drive(cfg: DriverCfg) -> anyhow::Result<()> {
     // the autorate note above).
     // Which TQUIC path each path spec stands for, see `specs_to_retire_for_events`.
     let mut bound_paths = BoundPaths::new();
-    let mut keepalive_next = Instant::now() + PATH_KEEPALIVE_CHECK;
     // When this end last sent each path a keep-alive PING (`paths_to_keep_alive`).
     let mut keepalive_last_ping = HashMap::new();
     // The paths the last `SetPathTargets` flagged for loss probes, and when
@@ -2062,6 +2128,7 @@ async fn drive(cfg: DriverCfg) -> anyhow::Result<()> {
                                 .map_err(|_| anyhow::anyhow!("MP path registry poisoned"))?
                                 .rescope(local_dst, path.clone(), scope);
                         }
+                        path_by_local.clear();
                     }
                     tracing::debug!(target: "mpq", is_server, ?from, ?local_dst, n = buf.len(), "mpquic rx dgram");
                     if let Err(e) = endpoint.recv(&mut buf, &info) {
@@ -2193,7 +2260,7 @@ async fn drive(cfg: DriverCfg) -> anyhow::Result<()> {
 
                         if add_result.is_err() {
                             path_specs.retain(|spec| *spec != (key.local_addr, key.remote_addr));
-                            unregister_path(key, &path_registry, &mut recv_tasks)?;
+                            unregister_path(key, &path_registry, &mut path_by_local, &mut recv_tasks)?;
                         }
                         let _ = result.send(add_result);
                     }
@@ -2311,7 +2378,7 @@ async fn drive(cfg: DriverCfg) -> anyhow::Result<()> {
                                 Ok(())
                             };
                             path_specs.retain(|spec| *spec != (local_addr, remote_addr));
-                            unregister_path(key, &path_registry, &mut recv_tasks)?;
+                            unregister_path(key, &path_registry, &mut path_by_local, &mut recv_tasks)?;
                             abandon_result
                         } else {
                             Ok(())
@@ -2426,6 +2493,7 @@ async fn drive(cfg: DriverCfg) -> anyhow::Result<()> {
                             conn,
                             &mut path_specs,
                             &path_registry,
+                            &mut path_by_local,
                             &mut recv_tasks,
                             &mut pending_path_events,
                         )?;
@@ -2533,13 +2601,22 @@ async fn drive(cfg: DriverCfg) -> anyhow::Result<()> {
             }
         }
 
-        if Instant::now() >= keepalive_next {
-            keepalive_next = Instant::now() + PATH_KEEPALIVE_CHECK;
-            if let Some(ci) = conn_index
-                && let Some(conn) = endpoint.conn_get_mut(ci)
-            {
-                keepalive_idle_paths(conn, &path_specs, &mut keepalive_last_ping, Instant::now());
-                heartbeat_standby_paths(conn, &standby_paths, &mut heartbeat_last_ping, Instant::now());
+        if let Some(ci) = conn_index
+            && let Some(conn) = endpoint.conn_get_mut(ci)
+        {
+            let now = Instant::now();
+            let health = keepalive_idle_paths(conn, &path_specs, &mut keepalive_last_ping, now);
+            heartbeat_standby_paths(conn, &standby_paths, &mut heartbeat_last_ping, now);
+            if let Some(at) = next_keepalive_due(
+                &health,
+                PATH_KEEPALIVE_INTERVAL,
+                &keepalive_last_ping,
+                &standby_paths,
+                STANDBY_HEARTBEAT_INTERVAL,
+                &heartbeat_last_ping,
+                now,
+            ) {
+                next_wake.set(Some(next_wake.get().map_or(at, |wake| wake.min(at))));
             }
         }
 
@@ -2594,6 +2671,7 @@ async fn drive(cfg: DriverCfg) -> anyhow::Result<()> {
                     conn,
                     &mut path_specs,
                     &path_registry,
+                    &mut path_by_local,
                     &mut recv_tasks,
                     &mut pending_path_events,
                 )?;
@@ -2645,7 +2723,7 @@ async fn drive(cfg: DriverCfg) -> anyhow::Result<()> {
                                 .map_err(|_| anyhow::anyhow!("MP path registry poisoned"))?
                                 .key_for_addresses(local, path_remote);
                             if let Some(key) = key {
-                                unregister_path(key, &path_registry, &mut recv_tasks)?;
+                                unregister_path(key, &path_registry, &mut path_by_local, &mut recv_tasks)?;
                                 pending_path_events.push_back(MpPathEvent::Down(key));
                             }
                         }
@@ -2758,11 +2836,12 @@ async fn drive(cfg: DriverCfg) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Drop a path's registry entry, and stop its carrier's receiver once the
-/// carrier carries no path any more.
+/// Drop a path's registry entry, clear any pending server rescope reference,
+/// and stop its carrier's receiver once the carrier carries no path any more.
 fn unregister_path(
     key: PathKey,
     path_registry: &RwLock<MpPathRegistry>,
+    path_by_local: &mut HashMap<SocketAddr, Arc<dyn MpDatagramPath>>,
     recv_tasks: &mut HashMap<CarrierId, tokio::task::JoinHandle<()>>,
 ) -> anyhow::Result<()> {
     let removed_carrier = path_registry
@@ -2770,8 +2849,11 @@ fn unregister_path(
         .map_err(|_| anyhow::anyhow!("MP path registry poisoned"))?
         .unregister(key);
     tracing::debug!(target: "mpq", ?key, removed_carrier, "MP path unregistered");
-    if removed_carrier && let Some(recv_task) = recv_tasks.remove(&key.carrier_id) {
-        recv_task.abort();
+    if removed_carrier {
+        path_by_local.remove(&key.local_addr);
+        if let Some(recv_task) = recv_tasks.remove(&key.carrier_id) {
+            recv_task.abort();
+        }
     }
     Ok(())
 }
@@ -5456,10 +5538,18 @@ mod tests {
             )
             .await
             .unwrap();
+            let (_client_rx, mut client_tx) = client_tunnel.split();
+            client_tx
+                .send(ZCPacket::new_with_payload(b"hello"))
+                .await
+                .unwrap();
+            client_tx.flush().await.unwrap();
             let (server_tunnel, server_handle) = server_task.await.unwrap().unwrap();
 
             client_handle.shutdown();
             server_handle.shutdown();
+            drop(_client_rx);
+            drop(client_tx);
             drop(client_tunnel);
             drop(server_tunnel);
             drop(client_handle);
@@ -5504,7 +5594,7 @@ mod tests {
                 )
                 .await
             });
-            let (_client_tunnel, client_handle) = session_from_datagram_paths_with_config(
+            let (client_tunnel, client_handle) = session_from_datagram_paths_with_config(
                 false,
                 vec![(c1, None)],
                 s1_addr,
@@ -5516,6 +5606,12 @@ mod tests {
             )
             .await
             .unwrap();
+            let (_client_rx, mut client_tx) = client_tunnel.split();
+            client_tx
+                .send(ZCPacket::new_with_payload(b"hello"))
+                .await
+                .unwrap();
+            client_tx.flush().await.unwrap();
             let (_server_tunnel, server_handle) = server_task.await.unwrap().unwrap();
 
             server_handle.add_path(s2, c2_addr, None).await.unwrap();
@@ -5573,7 +5669,7 @@ mod tests {
                 )
                 .await
             });
-            let (_client_tunnel, client_handle) = session_from_datagram_paths_with_config(
+            let (client_tunnel, client_handle) = session_from_datagram_paths_with_config(
                 false,
                 vec![(c1, None)],
                 s1_addr,
@@ -5585,6 +5681,12 @@ mod tests {
             )
             .await
             .unwrap();
+            let (_client_rx, mut client_tx) = client_tunnel.split();
+            client_tx
+                .send(ZCPacket::new_with_payload(b"hello"))
+                .await
+                .unwrap();
+            client_tx.flush().await.unwrap();
             let (_server_tunnel, server_handle) = server_task.await.unwrap().unwrap();
 
             server_handle.add_path(s2, c2_addr, None).await.unwrap();
@@ -5656,6 +5758,93 @@ mod tests {
             client_handle.shutdown();
             server_handle.shutdown();
         });
+    }
+
+    #[test]
+    fn next_keepalive_due_matches_due_paths_and_avoids_busy_loop() {
+        let now = Instant::now();
+        let p1: (SocketAddr, SocketAddr) = (
+            "127.0.0.1:41001".parse().unwrap(),
+            "127.0.0.2:41002".parse().unwrap(),
+        );
+        let p2: (SocketAddr, SocketAddr) = (
+            "127.0.0.1:41003".parse().unwrap(),
+            "127.0.0.2:41004".parse().unwrap(),
+        );
+        let health = vec![
+            (p1, PathHealth::Validated { idle: std::time::Duration::from_secs(5) }),
+            (p2, PathHealth::Pending),
+        ];
+        let mut keepalive_last = HashMap::new();
+        let mut heartbeat_last = HashMap::new();
+
+        // Active path p1 has 10 s remaining until 15 s idle keepalive.
+        let due = next_keepalive_due(
+            &health,
+            PATH_KEEPALIVE_INTERVAL,
+            &keepalive_last,
+            &[],
+            STANDBY_HEARTBEAT_INTERVAL,
+            &heartbeat_last,
+            now,
+        )
+        .expect("validated path must yield a keepalive deadline");
+        assert_eq!(due, now + std::time::Duration::from_secs(10));
+
+        // At that exact deadline, paths_to_keep_alive must pick p1.
+        let health_at_due = vec![
+            (p1, PathHealth::Validated { idle: PATH_KEEPALIVE_INTERVAL }),
+            (p2, PathHealth::Pending),
+        ];
+        assert_eq!(
+            paths_to_keep_alive(&health_at_due, PATH_KEEPALIVE_INTERVAL, &keepalive_last, due),
+            vec![p1]
+        );
+
+        // After recording last_ping = due, next deadline advances by full interval (no busy loop).
+        keepalive_last.insert(p1, due);
+        let next_after_ping = next_keepalive_due(
+            &health_at_due,
+            PATH_KEEPALIVE_INTERVAL,
+            &keepalive_last,
+            &[],
+            STANDBY_HEARTBEAT_INTERVAL,
+            &heartbeat_last,
+            due,
+        )
+        .unwrap();
+        assert_eq!(next_after_ping, due + PATH_KEEPALIVE_INTERVAL);
+
+        // Newly added standby path p2 with no heartbeat history is due immediately.
+        let standby_due = next_keepalive_due(
+            &health_at_due,
+            PATH_KEEPALIVE_INTERVAL,
+            &keepalive_last,
+            &[p2],
+            STANDBY_HEARTBEAT_INTERVAL,
+            &heartbeat_last,
+            due,
+        )
+        .unwrap();
+        assert_eq!(standby_due, due);
+        assert_eq!(
+            standby_heartbeats_due(&[p2], &heartbeat_last, STANDBY_HEARTBEAT_INTERVAL, due),
+            vec![p2]
+        );
+
+        // After recording heartbeat at `due`, next deadline is `due + 5s`.
+        heartbeat_last.insert(p2, due);
+        let next_standby = next_keepalive_due(
+            &health_at_due,
+            PATH_KEEPALIVE_INTERVAL,
+            &keepalive_last,
+            &[p2],
+            STANDBY_HEARTBEAT_INTERVAL,
+            &heartbeat_last,
+            due,
+        )
+        .unwrap();
+        assert_eq!(next_standby, due + STANDBY_HEARTBEAT_INTERVAL);
     }
     /// A datagram carrier whose traffic can be switched off in both
     /// directions, to black-hole one path of a session.
