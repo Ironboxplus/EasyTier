@@ -40,10 +40,42 @@ where
             .instance(request.instance.as_ref())?
             .toml_config()
             .ok_or_else(|| anyhow::anyhow!("shared TOML configuration is not available"))?;
-        let mut mp_scheduler_plugins =
-            crate::tunnel::mp_plugin::MpSchedulerRegistry::with_builtins().schemas();
-        mp_scheduler_plugins
-            .extend(crate::tunnel::mp_plugin::MpCcRegistry::with_builtins().schemas());
+        let tunable_to_proto = |t: crate::tunnel::mp_plugin::Tunable| {
+            let (kind, min, max, step, options) = t.kind.gui_parts();
+            easytier_proto::api::config::MpTunableSchema {
+                key: t.key.to_owned(),
+                label: t.label.to_owned(),
+                kind: kind.to_owned(),
+                min,
+                max,
+                step,
+                options,
+                default_json: t.default.to_string(),
+                help: t.help.to_owned(),
+            }
+        };
+        let mut mp_scheduler_plugins: Vec<_> =
+            crate::tunnel::mp_plugin::MpSchedulerRegistry::with_builtins()
+                .list()
+                .iter()
+                .map(|p| easytier_proto::api::config::MpSchedulerPluginSchema {
+                    name: p.name().to_owned(),
+                    description: p.description().to_owned(),
+                    tunables: p.tunables().into_iter().map(&tunable_to_proto).collect(),
+                    kind: "scheduler".to_owned(),
+                })
+                .collect();
+        mp_scheduler_plugins.extend(
+            crate::tunnel::mp_plugin::MpCcRegistry::with_builtins()
+                .list()
+                .iter()
+                .map(|p| easytier_proto::api::config::MpSchedulerPluginSchema {
+                    name: p.name().to_owned(),
+                    description: p.description().to_owned(),
+                    tunables: p.tunables().into_iter().map(&tunable_to_proto).collect(),
+                    kind: "congestion_control".to_owned(),
+                }),
+        );
         Ok(GetConfigResponse {
             config: Some(network_config_from_toml(&config)),
             toml_config: config.dump(),

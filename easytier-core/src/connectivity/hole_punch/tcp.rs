@@ -89,7 +89,7 @@ fn handoff_mode_for_flags(flags: &crate::proto::common::Flags) -> TcpHolePunchMo
 
 #[cfg(feature = "mpquic")]
 fn local_mode_for_peer(peer_mgr: &PeerManagerCore, peer_id: PeerId) -> TcpHolePunchMode {
-    let mode = handoff_mode_for_flags(&peer_mgr.get_global_ctx().get_flags());
+    let mode = handoff_mode_for_flags(&peer_mgr.get_global_ctx().flags());
     if mode == TcpHolePunchMode::Auto
         && peer_mgr
             .get_mp_session_manager()
@@ -1135,7 +1135,7 @@ where
 
             #[cfg(feature = "mpquic")]
             let slot = if let Some(peer_mgr) = self.peer_mgr.as_ref() {
-                let flags = peer_mgr.get_global_ctx().get_flags();
+                let flags = peer_mgr.get_global_ctx().flags();
                 let mp = flags
                     .mp
                     .clone()

@@ -38,7 +38,7 @@ fn debug_name_to_kebab(value: impl std::fmt::Debug) -> String {
 #[cfg(feature = "mpquic")]
 fn mp_path_identity(key: PathKey) -> MpPathIdentity {
     MpPathIdentity {
-        carrier_id: key.carrier_id,
+        carrier_id: key.carrier_id.0 as u64,
         local_addr: key.local_addr.to_string(),
         remote_addr: key.remote_addr.to_string(),
     }

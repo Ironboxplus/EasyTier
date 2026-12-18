@@ -307,13 +307,13 @@ mod mp_udp_direct {
     }
 
     pub(super) fn udp_direct_enabled(peer_manager: &PeerManagerCore) -> bool {
-        mp_udp_provider_enabled(&peer_manager.get_global_ctx().get_flags(), "udp-direct")
+        mp_udp_provider_enabled(&peer_manager.get_global_ctx().flags(), "udp-direct")
     }
 
     pub(super) fn udp_direct_egress_devices(peer_manager: &PeerManagerCore) -> Vec<String> {
         peer_manager
             .get_global_ctx()
-            .get_flags()
+            .flags()
             .mp
             .map(|mp| mp.egress_devices)
             .unwrap_or_default()
@@ -350,8 +350,9 @@ mod mp_udp_direct {
         egress_device: Option<&str>,
     ) -> anyhow::Result<Arc<UdpSocket>> {
         let global_ctx = peer_manager.get_global_ctx();
-        let socket_mark = global_ctx.get_flags().socket_mark;
-        let _guard = global_ctx.net_ns.guard();
+        let socket_mark = global_ctx.flags().socket_mark;
+        let net_ns = crate::egress::platform::MpNetNs::from_namespace(global_ctx.netns().as_ref());
+        let _guard = net_ns.guard();
         let bind_addr = match egress_device {
             Some(device) => {
                 let ip = crate::egress::platform::host_mp_platform()

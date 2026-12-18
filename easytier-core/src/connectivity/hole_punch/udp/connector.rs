@@ -535,7 +535,7 @@ where
         let candidates = data.peer_source.candidates().await;
         #[cfg(feature = "mpquic")]
         let peers_to_connect = if let Some(peer_mgr) = data.peer_mgr.as_ref() {
-            let flags = peer_mgr.get_global_ctx().get_flags();
+            let flags = peer_mgr.get_global_ctx().flags();
             let mp = flags
                 .mp
                 .clone()

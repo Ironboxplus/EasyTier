@@ -337,9 +337,9 @@ impl CorePeerContext {
             #[cfg(feature = "mpquic")]
             egress_inventory: arc_swap::ArcSwapOption::empty(),
             #[cfg(feature = "mpquic")]
-            egress_quality: Arc::new(crate::egress::egress_quality::EgressQualityManager::new(
+            egress_quality: crate::egress::egress_quality::EgressQualityManager::new(
                 crate::egress::egress_quality::EgressQualityConfig::default(),
-            )),
+            ),
             punch_pacer: Arc::new(crate::egress::punch_pacer::PunchPacer::default()),
         }
     }

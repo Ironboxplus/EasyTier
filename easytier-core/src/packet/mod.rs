@@ -698,11 +698,11 @@ impl ZCPacket {
 
     /// See the field.
     pub fn set_flow_key(&mut self, key: Option<FlowKey>) {
-        self.flow_key = key;
+        self.flow_hash = key.map(|k| k.0);
     }
 
     pub fn flow_key(&self) -> Option<FlowKey> {
-        self.flow_key
+        self.flow_hash.map(FlowKey)
     }
 
     /// `(class tag, inner flow hash)`; see the field.

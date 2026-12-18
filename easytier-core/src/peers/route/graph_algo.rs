@@ -291,8 +291,30 @@ pub fn k_edge_disjoint_paths(
 
 /// [`k_edge_disjoint_paths`] adapter for a `petgraph` `Graph` with `usize` edge
 /// costs (ET's `PeerGraph`). Node ids are the graph's `NodeIndex`.
-pub fn k_edge_disjoint_paths_in_graph<N>(
-    graph: &Graph<N, usize, Directed>,
+pub trait EdgeWeightU64: Copy + Default {
+    fn into_u64(self) -> u64;
+}
+
+impl EdgeWeightU64 for usize {
+    fn into_u64(self) -> u64 {
+        self as u64
+    }
+}
+
+impl EdgeWeightU64 for u64 {
+    fn into_u64(self) -> u64 {
+        self
+    }
+}
+
+impl EdgeWeightU64 for u32 {
+    fn into_u64(self) -> u64 {
+        self as u64
+    }
+}
+
+pub fn k_edge_disjoint_paths_in_graph<N, W: EdgeWeightU64>(
+    graph: &Graph<N, W, Directed>,
     src: NodeIndex,
     dst: NodeIndex,
     k: usize,
@@ -302,8 +324,8 @@ pub fn k_edge_disjoint_paths_in_graph<N>(
     let mut edges = Vec::with_capacity(graph.edge_count());
     for e in graph.edge_indices() {
         if let Some((a, b)) = graph.edge_endpoints(e) {
-            let w = graph.edge_weight(e).copied().unwrap_or(0);
-            edges.push((a.index(), b.index(), w as u64));
+            let w = graph.edge_weight(e).copied().unwrap_or_default().into_u64();
+            edges.push((a.index(), b.index(), w));
         }
     }
     k_edge_disjoint_paths(n, &edges, src.index(), dst.index(), k, budget_factor)

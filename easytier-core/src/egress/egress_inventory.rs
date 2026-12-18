@@ -465,27 +465,30 @@ impl EgressInventory {
         .await
         .map_err(|error| RouteError::Worker(error.to_string()))??;
 
+        let output_ifindex = native
+            .ifindex
+            .ok_or_else(|| RouteError::Lookup(format!("no output interface for {target}")))?;
         if let (Some(requested), Some(requested_ifindex)) =
             (requested_egress.as_ref(), requested_ifindex)
-            && native.ifindex != requested_ifindex
+            && output_ifindex != requested_ifindex
         {
             return Err(RouteError::EgressMismatch {
                 requested: requested.clone(),
                 requested_ifindex,
-                selected_ifindex: native.ifindex,
+                selected_ifindex: output_ifindex,
             });
         }
         let selected_egress = snapshot
             .interfaces
             .values()
-            .find(|interface| interface.runtime_ifindex == native.ifindex)
+            .find(|interface| interface.runtime_ifindex == output_ifindex)
             .map(|interface| interface.id.clone());
 
         Ok(RouteResolution {
             target,
             requested_egress,
             selected_egress,
-            output_ifindex: native.ifindex,
+            output_ifindex,
             source: native.source_ip,
             gateway: native.next_hop,
             metric: native.route_metric,

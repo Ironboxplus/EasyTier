@@ -5,9 +5,9 @@ import {
   type NetworkPeerConfig,
   type NetworkConfig as ProtoNetworkConfig,
   type PortForwardConfig,
-  type VpnPortalClientConfig,
   type VpnPortalConfig,
 } from '../generated/proto/api_manage'
+import type { VpnPortalClientConfig } from '../generated/proto/api_manage_types'
 import { ScalarType } from '@protobuf-ts/runtime'
 import { DnsRecordType, type DnsRecordRaw } from '../generated/proto/core_config'
 import type { FlagMeta } from '../generated/proto/annotations'

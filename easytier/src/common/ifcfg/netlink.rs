@@ -1204,7 +1204,10 @@ mod counter_tests {
     /// its ramp-up decision; fed the paths' sent bytes (none) it does not.
     #[test]
     fn non_mp_load_on_the_nic_makes_the_estimator_ramp_up() {
-        use crate::common::egress_quality::autorate::{LinkSqmEstimator, SqmConfig, SqmSample};
+        #[cfg(feature = "mpquic")]
+        use easytier_core::egress::egress_quality::autorate::{
+            LinkSqmEstimator, SqmConfig, SqmSample,
+        };
         use std::process::Command;
 
         let name = format!("etc{:x}", std::process::id() & 0xffff);

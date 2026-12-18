@@ -93,20 +93,17 @@ fn dump_profile(_cur_allocated: usize) {
 /// MP_SQM_PLAN.md S2.7: CLI values come from the plugin registry, the one
 /// list the config validator and the GUI also use.
 fn parse_mp_packet_scheduler(value: &str) -> Result<String, String> {
-    crate::tunnel::mp_plugin::MpSchedulerRegistry::with_builtins()
+    easytier_core::tunnel::mp_plugin::MpSchedulerRegistry::with_builtins()
         .get(value)
         .map(|_| value.to_string())
         .ok_or_else(|| format!("unknown MP packet scheduler {value:?}"))
 }
 
 fn parse_mp_congestion_control(value: &str) -> Result<String, String> {
-    use crate::common::transport_quality::CongestionControlProfile;
-    match CongestionControlProfile::parse(value) {
-        Ok(CongestionControlProfile::DummyExperimental) | Err(_) => {
-            Err(format!("unknown MP congestion control {value:?}"))
-        }
-        Ok(_) => Ok(value.to_string()),
-    }
+    easytier_core::tunnel::mp_plugin::MpCcRegistry::with_builtins()
+        .get(value)
+        .map(|_| value.to_string())
+        .ok_or_else(|| format!("unknown MP congestion control {value:?}"))
 }
 
 #[derive(Parser, Debug)]

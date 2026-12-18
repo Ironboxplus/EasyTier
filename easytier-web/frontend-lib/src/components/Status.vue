@@ -7,7 +7,7 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { AnimatePresence, motion } from 'motion-v'
 import { ipv4InetToString, ipv4ToString, ipv6ToString, UuidToStr } from '../modules/utils';
 import { numericValue, peerConns, trafficCounters, trafficRate, udpNatTypeName, type TrafficCounters } from '../modules/statusDisplay';
-import { Badge, Chip, Button, Dialog, ScrollPanel, Timeline, Divider, Card, } from 'primevue';
+import { Badge, Chip, Button, Dialog, Timeline, Divider, Card, } from 'primevue';
 import NetworkChart from './NetworkChart.vue'
 import VpnPortalDialog from './VpnPortalDialog.vue'
 import PeerList, { type PeerRow } from './PeerList.vue'
@@ -360,14 +360,6 @@ function natType(info: PeerRoutePair): string {
   return udpNatTypeName(info.route?.stun_info)
 }
 
-function isPublicServerRoute(info: PeerRoutePair): boolean {
-  return info.route?.feature_flag?.is_public_server ?? false
-}
-
-function shouldAvoidRelayData(info: PeerRoutePair): boolean {
-  return info.route?.feature_flag?.avoid_relay_data ?? false
-}
-
 const peerCount = computed(() => {
   if (!peerRouteInfos.value)
     return 0
@@ -466,7 +458,7 @@ function showEventLogs() {
       </Timeline>
     </Dialog>
 
-    <VpnPortalDialog v-if="vpnPortalVisible && curNetworkInst && vpnPortalEnabled" :key="curNetworkInst.instance_id"
+    <VpnPortalDialog v-if="vpnPortalVisible && curNetworkInst && vpnPortalEnabled && api" :key="curNetworkInst.instance_id"
       :instance="curNetworkInst" :api="api" :readonly="readonly" @close="vpnPortalVisible = false" />
 
     <Card v-if="curNetworkInst?.error_msg">

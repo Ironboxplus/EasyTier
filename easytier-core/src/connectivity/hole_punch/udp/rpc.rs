@@ -181,6 +181,7 @@ fn both_easy_symmetric_response_to_rpc(
     SendPunchPacketBothEasySymResponse {
         is_busy: response.is_busy,
         base_mapped_addr: response.base_mapped_addr.map(Into::into),
+        mp_accepted: false,
     }
 }
 

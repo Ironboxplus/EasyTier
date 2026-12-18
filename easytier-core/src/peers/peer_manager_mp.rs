@@ -58,7 +58,7 @@ impl MpPeerManagerState {
             .mp
             .clone()
             .unwrap_or_else(gen_default_mp_config);
-        let mp_session_manager = Arc::new(MpSessionManager::new_with_egress_quality(
+        let mp_session_manager = Arc::new(MpSessionManager::new_with_config(
             mp_config,
             context.egress_quality_manager().clone(),
         ));
@@ -104,7 +104,7 @@ pub(super) fn classify_mp_dataplane_tag(
         return;
     };
     let packet_type = hdr.packet_type;
-    if let Some(policy) = mp_session_manager.data_plane_policy() {
+    if let Some(policy) = mp_session_manager.data_plane_hint() {
         let inner = match packet_type {
             t if t == PacketType::Data as u8
                 || t == PacketType::KcpSrc as u8
@@ -472,9 +472,10 @@ impl PeerManagerCore {
                 }
                 let flags = context.flags();
                 if applied_static_limit != flags.egress_wire_limit_bps {
-                    context
-                        .egress_quality_manager()
-                        .set_static_limit_bps(flags.egress_wire_limit_bps.map(WireBitrate));
+                    context.egress_quality_manager().set_static_ceiling(
+                        flags.egress_wire_limit_bps.map(WireBitrate),
+                        std::collections::HashMap::new(),
+                    );
                     applied_static_limit = flags.egress_wire_limit_bps;
                 }
                 let config = flags.mp.clone().unwrap_or_else(gen_default_mp_config);
@@ -891,7 +892,7 @@ impl PeerManagerCore {
                     first_hop_peer_id,
                     egress_device.as_deref(),
                 );
-                let key = spec.key();
+                let key = spec.key;
                 let remote_url = build_url_from_socket_addr(&remote_addr.to_string(), "mpquic");
                 relay_paths += 1;
                 match self

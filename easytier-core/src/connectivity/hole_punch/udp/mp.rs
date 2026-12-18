@@ -263,6 +263,25 @@ fn spawn_confirmed_raw_mp_server_handoff(
     });
 }
 
+async fn allow_punch_packet(
+    peer_mgr: &PeerManagerCore,
+    local_addr: Option<SocketAddr>,
+    dest_ip: IpAddr,
+) -> bool {
+    let global_ctx = peer_mgr.get_global_ctx();
+    let flags = global_ctx.flags();
+    let Some(mp) = flags.mp.as_ref().filter(|m| m.enabled) else {
+        return true;
+    };
+    let Some(pacer) = global_ctx.punch_pacer() else {
+        return true;
+    };
+    let inventory = global_ctx.egress_inventory();
+    pacer
+        .allow(mp, inventory.as_deref(), local_addr, dest_ip)
+        .await
+}
+
 async fn send_symmetric_hole_punch_packet(
     peer_mgr: &PeerManagerCore,
     ports: &[u16],
@@ -270,15 +289,11 @@ async fn send_symmetric_hole_punch_packet(
     socket: &Arc<UdpSocket>,
     transaction_id: u32,
 ) {
-    let global_ctx = peer_mgr.get_global_ctx();
     let local_addr = socket.local_addr().ok();
     for port in ports {
         for ip in public_ips {
             let dest_addr = SocketAddr::V4(SocketAddrV4::new(*ip, *port));
-            if !global_ctx
-                .allow_punch_packet(local_addr, dest_addr.ip())
-                .await
-            {
+            if !allow_punch_packet(peer_mgr, local_addr, dest_addr.ip()).await {
                 continue;
             }
             let packet =
@@ -383,7 +398,7 @@ where
             return Ok(None);
         }
         let provider = normalize_mp_udp_provider(&input.mp_provider);
-        let flags = self.peer_mgr.get_global_ctx().get_flags();
+        let flags = self.peer_mgr.get_global_ctx().flags();
         if !mp_udp_provider_enabled(&flags, provider) {
             return Ok(None);
         }
@@ -496,12 +511,11 @@ where
         let mut dest_addrs = vec![dest_addr];
         dest_addrs.extend(mp_alt_dest_addrs(dest_addr, request.mp_alt_dest_ips));
 
-        let global_ctx = self.peer_mgr.get_global_ctx();
         let local_addr = listener.local_addr().ok();
         for _ in 0..request.packet_batch_count {
             for _ in 0..request.packet_count_per_batch {
                 for addr in &dest_addrs {
-                    if !global_ctx.allow_punch_packet(local_addr, addr.ip()).await {
+                    if !allow_punch_packet(&self.peer_mgr, local_addr, addr.ip()).await {
                         continue;
                     }
                     let packet =
@@ -624,7 +638,7 @@ where
         &self,
         request: &SendPunchPacketBothEasySymRequest,
     ) -> rpc_types::error::Result<Option<SendPunchPacketBothEasySymResponse>> {
-        if !request.use_mp || !mp_udp_punch_enabled(&self.peer_mgr.get_global_ctx().get_flags()) {
+        if !request.use_mp || !mp_udp_punch_enabled(&self.peer_mgr.get_global_ctx().flags()) {
             return Ok(None);
         }
         if request.requester_peer_id == 0 {
