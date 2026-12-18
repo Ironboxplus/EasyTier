@@ -549,11 +549,11 @@ mod listener_tests {
         let (server, client) = tokio::time::timeout(Duration::from_secs(3), async {
             match protocol {
                 "tcp" => {
-                    let mut dialer = runtime_rpc_dialer(url);
+                    let dialer = runtime_rpc_dialer(url);
                     tokio::join!(listener.accept(), dialer.connect())
                 }
                 "udp" => {
-                    let mut dialer = runtime_udp_tunnel_dialer(url);
+                    let dialer = runtime_udp_tunnel_dialer(url);
                     tokio::join!(listener.accept(), dialer.connect())
                 }
                 _ => unreachable!(),

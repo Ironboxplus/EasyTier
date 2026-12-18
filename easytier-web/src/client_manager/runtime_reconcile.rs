@@ -1065,7 +1065,7 @@ mod tests {
 
         // 1380 typed in is a manual value, not the automatic one: not a hot patch.
         assert!(
-            web_source_runtime_patch(&current, &desired)
+            web_source_runtime_patch(&current, &desired, false, true)
                 .expect("build patch")
                 .is_none()
         );
@@ -1593,6 +1593,7 @@ mod tests {
                     } else {
                         String::new()
                     },
+                    ..Default::default()
                 }));
                 let calls = Arc::new(AtomicUsize::new(0));
                 let mut peer: SessionPeerClient = Box::new(PeerReader {
@@ -1629,6 +1630,7 @@ mod tests {
         let mut reader: SessionConfigClient = Box::new(ConfigReader(GetConfigResponse {
             config: Some(reported),
             toml_config: desired.gen_config().unwrap().dump(),
+            ..Default::default()
         }));
         let observed = get_runtime_config(&mut reader, &mut peer, id, true)
             .await
