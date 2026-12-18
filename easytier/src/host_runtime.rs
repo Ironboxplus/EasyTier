@@ -300,12 +300,12 @@ mod mp_platform {
             {
                 let res = crate::common::ifcfg::native_route_to(target, output_ifindex)?;
                 Ok(NativeRouteLookup {
-                    ifindex: res.ifindex,
-                    luid: res.luid,
-                    source_ip: res.source_ip,
-                    next_hop: res.next_hop,
-                    route_metric: res.route_metric,
-                    table_id: res.table_id,
+                    ifindex: Some(res.output_ifindex),
+                    luid: None,
+                    source_ip: res.source,
+                    next_hop: res.gateway,
+                    route_metric: res.metric,
+                    table_id: res.table,
                 })
             }
             #[cfg(not(any(target_os = "linux", target_os = "windows")))]
@@ -327,12 +327,19 @@ mod mp_platform {
             bind_dev: Option<&str>,
             socket_mark: Option<u32>,
         ) -> std::io::Result<()> {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            if let Some(mark) = socket_mark {
+                socket.set_mark(mark)?;
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            let _ = socket_mark;
             crate::tunnel::common::setup_socket2_ext(
                 socket,
                 bind_addr,
                 bind_dev.map(ToOwned::to_owned),
                 false,
-                socket_mark,
+                false,
+                false,
             )
             .map_err(|e| std::io::Error::other(e.to_string()))
         }

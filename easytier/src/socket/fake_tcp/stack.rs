@@ -825,7 +825,7 @@ mod tests {
 
     fn recording_socket() -> (Stack, Arc<RecordingTun>, Socket, flume::Sender<Bytes>) {
         let tun = Arc::new(RecordingTun::default());
-        let stack = Stack::new(tun.clone(), Ipv4Addr::LOCALHOST, None, None);
+        let stack = Stack::new(tun.clone(), None);
         let local: SocketAddr = "127.0.0.1:10000".parse().unwrap();
         let remote: SocketAddr = "192.0.2.1:20000".parse().unwrap();
         let socket = stack
@@ -845,8 +845,8 @@ mod tests {
 
     fn peer_packet(socket: &Socket, seq: u32, ack: u32, payload: &[u8]) -> Bytes {
         build_tcp_packet(
-            MacAddr::zero(),
-            MacAddr::zero(),
+            MacAddr([0; 6]),
+            MacAddr([0; 6]),
             socket.remote_addr,
             socket.local_addr,
             seq,
@@ -858,8 +858,8 @@ mod tests {
 
     fn kernel_ack(socket: &Socket, receive_next: u32) -> Bytes {
         build_tcp_packet(
-            MacAddr::zero(),
-            MacAddr::zero(),
+            MacAddr([0; 6]),
+            MacAddr([0; 6]),
             socket.local_addr,
             socket.remote_addr,
             99,
@@ -921,12 +921,7 @@ mod tests {
     #[tokio::test]
     async fn takeover_routes_outbound_kernel_headers_to_the_punched_socket() {
         let (tx, rx) = flume::bounded(8);
-        let stack = Stack::new(
-            Arc::new(BidirectionalTun(rx)),
-            Ipv4Addr::LOCALHOST,
-            None,
-            None,
-        );
+        let stack = Stack::new(Arc::new(BidirectionalTun(rx)), None);
         let socket = stack
             .try_alloc_established_socket(
                 "127.0.0.1:10000".parse().unwrap(),
@@ -966,8 +961,8 @@ mod tests {
             );
             let (_, _, _, ack) = parse_ip_packet(&sent[0]).unwrap();
             assert!(ack.payload().is_empty());
-            assert_eq!(ack.get_sequence(), 100);
-            assert_eq!(ack.get_acknowledgement(), 400);
+            assert_eq!(ack.seq_number().0 as u32, 100);
+            assert_eq!(ack.ack_number().0 as u32, 400);
         }
     }
 
@@ -990,12 +985,12 @@ mod tests {
         let sent = tun.0.lock().unwrap();
         let (_, _, _, tcp) = parse_ip_packet(&sent[1]).unwrap();
         assert_eq!(
-            tcp.get_sequence(),
+            tcp.seq_number().0 as u32,
             103,
             "a stale kernel ACK rewound raw sequence"
         );
         assert_eq!(
-            tcp.get_acknowledgement(),
+            tcp.ack_number().0 as u32,
             405,
             "reordered payload rewound ACK"
         );
@@ -1077,7 +1072,7 @@ mod tests {
             .lock()
             .unwrap()
             .iter()
-            .map(|packet| parse_ip_packet(packet).unwrap().3.get_sequence())
+            .map(|packet| parse_ip_packet(packet).unwrap().3.seq_number().0 as u32)
             .collect();
         sequences.sort_unstable();
         assert_eq!(sequences, (100..612).collect::<Vec<_>>());

@@ -279,13 +279,17 @@ impl NetlinkIfConfiger {
                         .preferred_source()
                         .or_else(|| route.source().copied());
                     let table_id = route.table_id().ok().filter(|&t| t != 0);
+                    let output_ifindex = route.oif().ok_or_else(|| {
+                        Error::RouteError(Some(format!(
+                            "RTM_GETROUTE returned no output interface for {target}"
+                        )))
+                    })?;
                     return Ok(NativeRouteLookup {
-                        ifindex: route.oif(),
-                        luid: None,
-                        source_ip,
-                        next_hop: route.gateway(),
-                        route_metric: route.priority(),
-                        table_id,
+                        output_ifindex,
+                        source: source_ip,
+                        gateway: route.gateway(),
+                        metric: route.priority(),
+                        table: table_id,
                     });
                 }
             }

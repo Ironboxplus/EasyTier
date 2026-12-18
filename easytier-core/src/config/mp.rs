@@ -346,7 +346,8 @@ pub fn validate_mp_config(config: &MpConfig) -> Result<(), anyhow::Error> {
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum TcpHolePunchMode {
     #[default]
     Auto,

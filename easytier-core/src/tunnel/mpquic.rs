@@ -8423,7 +8423,7 @@ mod tests {
                 .status();
         }
 
-        fn create_netns(name: &str, ip: &str) {
+        fn create_netns(name: &str, ip: &str, ipv6: &str) {
             del_netns(name);
             let host_veth = get_host_veth_name(name);
             let peer_veth = format!("veth_{name}_p");
@@ -8432,6 +8432,7 @@ mod tests {
             run(&["ip", "link", "set", &peer_veth, "netns", name]);
             run(&["ip", "netns", "exec", name, "ip", "link", "set", "lo", "up"]);
             run(&["ip", "netns", "exec", name, "ip", "addr", "add", ip, "dev", &peer_veth]);
+            run(&["ip", "netns", "exec", name, "ip", "-6", "addr", "add", ipv6, "dev", &peer_veth]);
             run(&["ip", "netns", "exec", name, "ip", "link", "set", &peer_veth, "up"]);
             run(&["ip", "link", "set", &host_veth, "up"]);
         }
@@ -8481,13 +8482,13 @@ mod tests {
                 ] {
                     create_netns(ns, v4, v6);
                     let host = get_host_veth_name(ns);
-                    run(&["ip", "link", "set", host, "netns", ROUTER_NS]);
+                    run(&["ip", "link", "set", &host, "netns", ROUTER_NS]);
                     for addr in router_addrs {
-                        in_ns(ROUTER_NS, &["ip", "addr", "add", addr, "dev", host]);
+                        in_ns(ROUTER_NS, &["ip", "addr", "add", addr, "dev", &host]);
                     }
-                    in_ns(ROUTER_NS, &["ip", "link", "set", host, "up"]);
+                    in_ns(ROUTER_NS, &["ip", "link", "set", &host, "up"]);
                     if let Some(netem) = netem {
-                        let mut args = vec!["tc", "qdisc", "add", "dev", host, "root", "netem"];
+                        let mut args = vec!["tc", "qdisc", "add", "dev", &host, "root", "netem"];
                         args.extend(netem.split_whitespace());
                         in_ns(ROUTER_NS, &args);
                     }
@@ -8501,7 +8502,7 @@ mod tests {
                     in_ns(
                         ROUTER_NS,
                         &[
-                            "iptables", "-t", "nat", "-A", "POSTROUTING", "-o", uplink, "-m",
+                            "iptables", "-t", "nat", "-A", "POSTROUTING", "-o", &uplink, "-m",
                             "statistic", "--mode", "nth", "--every", "2", "--packet", "1", "-j",
                             "SNAT", "--to-source", WAN2,
                         ],
@@ -8509,7 +8510,7 @@ mod tests {
                     in_ns(
                         ROUTER_NS,
                         &[
-                            "iptables", "-t", "nat", "-A", "POSTROUTING", "-o", uplink, "-j",
+                            "iptables", "-t", "nat", "-A", "POSTROUTING", "-o", &uplink, "-j",
                             "SNAT", "--to-source", WAN1,
                         ],
                     );
