@@ -18,6 +18,7 @@ pub mod netns;
 pub mod network;
 #[cfg(feature = "management")]
 pub mod os_info;
+#[cfg(feature = "mpquic")]
 pub use easytier_core::egress::punch_pacer;
 pub mod stun;
 #[cfg(feature = "management")]

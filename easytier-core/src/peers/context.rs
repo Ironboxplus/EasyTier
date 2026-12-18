@@ -280,6 +280,7 @@ pub(crate) struct CorePeerContext {
     egress_inventory: arc_swap::ArcSwapOption<crate::egress::egress_inventory::EgressInventory>,
     #[cfg(feature = "mpquic")]
     egress_quality: Arc<crate::egress::egress_quality::EgressQualityManager>,
+    #[cfg(feature = "mpquic")]
     punch_pacer: Arc<crate::egress::punch_pacer::PunchPacer>,
 }
 
@@ -340,6 +341,7 @@ impl CorePeerContext {
             egress_quality: crate::egress::egress_quality::EgressQualityManager::new(
                 crate::egress::egress_quality::EgressQualityConfig::default(),
             ),
+            #[cfg(feature = "mpquic")]
             punch_pacer: Arc::new(crate::egress::punch_pacer::PunchPacer::default()),
         }
     }
@@ -375,6 +377,7 @@ impl CorePeerContext {
         &self.egress_quality
     }
 
+    #[cfg(feature = "mpquic")]
     pub fn punch_pacer(&self) -> &Arc<crate::egress::punch_pacer::PunchPacer> {
         &self.punch_pacer
     }
@@ -690,6 +693,7 @@ pub(crate) trait PeerContext: Send + Sync {
         None
     }
 
+    #[cfg(feature = "mpquic")]
     fn punch_pacer(&self) -> Option<Arc<crate::egress::punch_pacer::PunchPacer>> {
         None
     }
@@ -960,6 +964,7 @@ impl PeerContext for CorePeerContext {
         Some(self.egress_quality.clone())
     }
 
+    #[cfg(feature = "mpquic")]
     fn punch_pacer(&self) -> Option<Arc<crate::egress::punch_pacer::PunchPacer>> {
         Some(self.punch_pacer.clone())
     }

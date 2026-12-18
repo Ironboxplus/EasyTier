@@ -10,5 +10,6 @@ pub mod egress_inventory;
 pub mod egress_quality;
 #[cfg(feature = "mpquic")]
 pub mod platform;
+#[cfg(feature = "mpquic")]
 pub mod punch_pacer;
 pub mod transport_quality;
