@@ -271,10 +271,14 @@ async fn current_ip_collection_does_not_reuse_stale_bind_address_after_handoff()
     let namespace = RealNetns::new();
     namespace.add_dummy();
 
-    let config = TomlConfigLoader::default();
-    config.set_netns(Some(namespace.name.clone()));
-    let global_ctx = Arc::new(easytier::common::global_ctx::GlobalCtx::new(config));
-    let cached = global_ctx.get_ip_collector().collect_ip_addrs().await;
+    let runtime = native_host_runtime();
+    let ctx = SocketContext::default()
+        .with_netns(Some(NetNamespace::new(namespace.name.clone())));
+    let cached = easytier_core::connectivity::composite::ConnectorRuntime::collect_ip_addrs(
+        runtime.as_ref(),
+        &ctx,
+    )
+    .await;
     assert!(
         cached
             .interface_ipv4s
@@ -285,9 +289,6 @@ async fn current_ip_collection_does_not_reuse_stale_bind_address_after_handoff()
     namespace.remove_address("192.0.2.10/24");
     namespace.add_address("198.51.100.10/24");
 
-    let runtime = native_host_runtime();
-    let ctx = SocketContext::default()
-        .with_netns(Some(NetNamespace::new(namespace.name.clone())));
     let bind_addr: SocketAddr = "198.51.100.10:0".parse().unwrap();
     let mut listener = TcpTunnelListener::new_with_bind(
         bind_addr,
