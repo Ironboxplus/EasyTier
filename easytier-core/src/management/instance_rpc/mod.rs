@@ -694,7 +694,7 @@ where
             })?;
             Ok(easytier_proto::api::instance::ResolveEgressRouteResponse {
                 resolution_json,
-                schema_version: 2,
+                schema_version: 1,
             })
         }
         #[cfg(not(feature = "mpquic"))]
