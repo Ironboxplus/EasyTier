@@ -6977,10 +6977,15 @@ mod tests {
             let mut longest = std::time::Duration::ZERO;
             while tokio::time::Instant::now() < stop {
                 let started = tokio::time::Instant::now();
-                if send.send(ZCPacket::new_with_payload(&payload)).await.is_err() {
-                    break;
+                match tokio::time::timeout_at(
+                    stop,
+                    send.send(ZCPacket::new_with_payload(&payload)),
+                )
+                .await
+                {
+                    Ok(Ok(())) => longest = longest.max(started.elapsed()),
+                    _ => break,
                 }
-                longest = longest.max(started.elapsed());
             }
             (send, longest)
         })

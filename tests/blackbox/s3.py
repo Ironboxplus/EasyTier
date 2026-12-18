@@ -45,8 +45,18 @@ RPC = "127.0.0.1:15888"
 # /etc/netns/<ns>/hosts (ip netns exec bind-mounts it over /etc/hosts), so ET runs its unmodified
 # NAT detection; the TCP STUN list is not configurable, so name mapping is the only way in.
 STUN_IPS = ["198.18.0.1", "198.18.0.2"]
-STUN_NAMES = {"stun.miwifi.com": 0, "stun.chat.bilibili.com": 1, "stun.hitv.com": 0,
-              "stun.hot-chilli.net": 0, "stun.fitauto.ru": 1}
+STUN_NAMES = {
+    "stun.miwifi.com": 0,
+    "stun.chat.bilibili.com": 1,
+    "stun.hitv.com": 0,
+    "stun.hot-chilli.net": 0,
+    "stun.fitauto.ru": 1,
+    "fwa.lifesizecloud.com": 0,
+    "global.turn.twilio.com": 1,
+    "turn.cloudflare.com": 0,
+    "stun.voip.blackberry.com": 1,
+    "stun.radiojar.com": 0,
+}
 CC_NAMES = ["cubic", "bbr", "bbr3", "copa", "brutal"]
 
 
