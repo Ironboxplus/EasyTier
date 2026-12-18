@@ -9277,4 +9277,33 @@ mod tests {
         let server_outcome = server_task.await.unwrap().unwrap();
         assert!(matches!(server_outcome, OfferPathResult::NewTunnel(_)));
     }
+
+    #[tokio::test]
+    async fn runtime_snapshots_bounds_total_wait_across_many_unresponsive_peers() {
+        let manager = MpSessionManager::new(test_egress_quality_manager());
+        let mut guards = Vec::new();
+        for peer_id in 1..=6u32 {
+            let (handle, guard) = MpSessionHandle::unanswered_for_test();
+            guards.push(guard);
+            manager.sessions.insert(
+                peer_id,
+                Arc::new(Mutex::new(Some(Session {
+                    handle,
+                    congestion_control: CongestionControlProfile::EngineDefault,
+                    is_server: false,
+                }))),
+            );
+        }
+
+        let started = Instant::now();
+        let snapshots = manager.runtime_snapshots().await.unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(snapshots.len(), 6);
+        assert!(
+            elapsed < std::time::Duration::from_millis(900),
+            "runtime_snapshots must bound wait across unresponsive peers instead of waiting serially per peer (took {elapsed:?})"
+        );
+        drop(guards);
+    }
 }

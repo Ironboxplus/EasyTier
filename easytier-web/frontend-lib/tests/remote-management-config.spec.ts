@@ -412,4 +412,81 @@ describe('RemoteManagement MP hot patch', () => {
       wrapper.unmount()
     }
   })
+
+  it('retains previous network info on transient undefined poll and clears only on explicit running: false', async () => {
+    vi.useFakeTimers()
+    const api = runningApi(mpConfig())
+    let call = 0
+    api.get_network_info = vi.fn(async () => {
+      call += 1
+      if (call === 1) {
+        return { running: true, error_msg: '', mp_runtime: { peers: [], egress: [], sample_time_ms: 42 } }
+      }
+      if (call === 2) {
+        return undefined
+      }
+      return { running: false, error_msg: 'stopped' }
+    })
+    const wrapper = mountRunning(api)
+    try {
+      await settleRemoteManagement()
+      const status = wrapper.findComponent({ name: 'Status' })
+      expect((status.props('curNetworkInst') as any).running).toBe(true)
+      expect((status.props('curNetworkInst') as any).detail.mp_runtime.sample_time_ms).toBe(42)
+
+      // Next periodic poll returns undefined (transient read failure): must retain previous detail.
+      await vi.advanceTimersByTimeAsync(1100)
+      await settleRemoteManagement()
+      expect((status.props('curNetworkInst') as any).running).toBe(true)
+      expect((status.props('curNetworkInst') as any).detail?.mp_runtime?.sample_time_ms).toBe(42)
+
+      // Explicit running: false response updates state cleanly.
+      await vi.advanceTimersByTimeAsync(1100)
+      await settleRemoteManagement()
+      expect((status.props('curNetworkInst') as any).running).toBe(false)
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
+  })
+
+  it('ignores stale out-of-order get_network_config responses after switching instances', async () => {
+    const secondId = '22222222-2222-2222-2222-222222222222'
+    const secondUuid = { part1: 0x22222222, part2: 0x22222222, part3: 0x22222222, part4: 0x22222222 }
+    const cfgA = { ...mpConfig(), instance_id: INSTANCE_ID, hostname: 'host-a', mtu: 1300 }
+    const cfgB = { ...mpConfig(), instance_id: secondId, hostname: 'host-b', mtu: 1360 }
+
+    let resolveA!: (value: NetworkConfig) => void
+    const api = runningApi(cfgA)
+    api.list_network_instance_ids = vi.fn(async () => ({
+      disabled_inst_ids: [],
+      running_inst_ids: [INSTANCE_UUID, secondUuid],
+    }))
+    api.get_network_config = vi.fn((id: string) => {
+      if (id === INSTANCE_ID) {
+        return new Promise<NetworkConfig>((resolve) => {
+          resolveA = resolve
+        })
+      }
+      return Promise.resolve(cloneConfig(cfgB))
+    })
+
+    const wrapper = mountRunning(api)
+    try {
+      await settleRemoteManagement()
+      // Switch to instance B before instance A's get_network_config finishes.
+      await wrapper.setProps({ instanceId: secondId })
+      await settleRemoteManagement()
+
+      const status = wrapper.findComponent({ name: 'Status' })
+      expect(status.props('mtu')).toBe(1360)
+
+      // Now resolve stale instance A config: must NOT overwrite instance B's config.
+      resolveA(cloneConfig(cfgA))
+      await settleRemoteManagement()
+      expect(status.props('mtu')).toBe(1360)
+    } finally {
+      wrapper.unmount()
+    }
+  })
 })
