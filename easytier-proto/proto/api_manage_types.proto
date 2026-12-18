@@ -1,0 +1,26 @@
+syntax = "proto3";
+
+// Shared data types in package `api.manage` split out so both
+// `api_config_patch.proto` and `api_manage.proto` can import them without an
+// import cycle while preserving the exact `api.manage` package and wire schema.
+package api.manage;
+
+message ManagedCredentialConfig {
+  string credential_id = 1;
+  string credential_secret = 2;
+  repeated string groups = 3;
+  bool allow_relay = 4;
+  repeated string allowed_proxy_cidrs = 5;
+  int64 expiry_unix = 6;
+  optional bool reusable = 7;
+}
+
+message ManagedCredentialSet {
+  repeated ManagedCredentialConfig entries = 1;
+}
+
+message VpnPortalClientConfig {
+  string name = 1;
+  string virtual_ip = 2;
+  repeated string groups = 3;
+}
