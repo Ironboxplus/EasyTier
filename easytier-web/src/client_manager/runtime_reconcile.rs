@@ -1561,6 +1561,20 @@ mod tests {
                     }),
                 })
             }
+            async fn get_egress_inventory(
+                &self,
+                _: BaseController,
+                _: GetEgressInventoryRequest,
+            ) -> easytier::proto::rpc_types::error::Result<GetEgressInventoryResponse> {
+                unreachable!("route configuration readback only uses ShowNodeInfo")
+            }
+            async fn resolve_egress_route(
+                &self,
+                _: BaseController,
+                _: ResolveEgressRouteRequest,
+            ) -> easytier::proto::rpc_types::error::Result<ResolveEgressRouteResponse> {
+                unreachable!("route configuration readback only uses ShowNodeInfo")
+            }
         }
         let id = "11111111-1111-1111-1111-111111111111";
         for (has_raw_config, supports_patch) in [(false, false), (true, false), (false, true)] {

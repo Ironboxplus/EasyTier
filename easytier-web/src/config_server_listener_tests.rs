@@ -3,7 +3,7 @@ use super::get_config_server_listeners;
 #[test]
 fn tcp_and_udp_candidates_do_not_depend_on_default_routes() {
     for protocol in ["tcp", "udp"] {
-        let listeners = get_config_server_listeners(protocol, 22020).unwrap();
+        let listeners = get_config_server_listeners(protocol, 22020, None).unwrap();
         assert_eq!(listeners.len(), 2);
         assert_eq!(
             listeners[0].local_url().as_str(),
@@ -18,7 +18,7 @@ fn tcp_and_udp_candidates_do_not_depend_on_default_routes() {
 
 #[test]
 fn websocket_listener_remains_ipv4_only() {
-    let listeners = get_config_server_listeners("ws", 22020).unwrap();
+    let listeners = get_config_server_listeners("ws", 22020, None).unwrap();
     assert_eq!(listeners.len(), 1);
     assert_eq!(listeners[0].local_url().as_str(), "ws://0.0.0.0:22020/");
 }
@@ -26,14 +26,14 @@ fn websocket_listener_remains_ipv4_only() {
 #[test]
 fn invalid_protocol_is_rejected() {
     for protocol in ["invalid", "wss", "quic"] {
-        assert!(get_config_server_listeners(protocol, 22020).is_err());
+        assert!(get_config_server_listeners(protocol, 22020, None).is_err());
     }
 }
 
 #[tokio::test]
 async fn ipv4_listeners_bind_even_when_ipv6_is_unavailable() {
     for protocol in ["tcp", "udp", "ws"] {
-        let mut ipv4 = get_config_server_listeners(protocol, 0)
+        let mut ipv4 = get_config_server_listeners(protocol, 0, None)
             .unwrap()
             .pop()
             .unwrap();

@@ -526,28 +526,19 @@ async fn main() {
 #[cfg(test)]
 mod listener_tests {
     use super::*;
-    use easytier::tunnel::{
-        TunnelConnector, packet_def::ZCPacket, tcp::TcpTunnelConnector, udp::UdpTunnelConnector,
-    };
+    use std::time::Duration;
+    use easytier::proto::rpc::standalone::{runtime_rpc_dialer, runtime_udp_tunnel_dialer};
+    use easytier_core::{connectivity::protocol::raw::TunnelDialer, packet::ZCPacket};
     use futures::{SinkExt, StreamExt};
 
     async fn loopback_echo(protocol: &str, address: IpAddr) {
-        let (v6, v4) = get_config_server_listeners(protocol, 0, Some(address))
-            .await
-            .unwrap();
-        let mut listener = if address.is_ipv4() {
-            assert!(
-                v6.is_none(),
-                "explicit IPv4 must not create an IPv6 listener"
-            );
-            v4.expect("explicit IPv4 listener missing")
-        } else {
-            assert!(
-                v4.is_none(),
-                "explicit IPv6 must not create an IPv4 listener"
-            );
-            v6.expect("explicit IPv6 listener missing")
-        };
+        let mut listeners = get_config_server_listeners(protocol, 0, Some(address)).unwrap();
+        assert_eq!(
+            listeners.len(),
+            1,
+            "explicit {address} must create exactly one listener"
+        );
+        let mut listener = listeners.pop().unwrap();
         listener.listen().await.unwrap();
         let url = listener.local_url();
         assert_eq!(
@@ -555,13 +546,18 @@ mod listener_tests {
             address.to_string()
         );
         assert_ne!(url.port(), Some(0));
-        let mut connector: Box<dyn TunnelConnector> = match protocol {
-            "tcp" => Box::new(TcpTunnelConnector::new(url)),
-            "udp" => Box::new(UdpTunnelConnector::new(url)),
-            _ => unreachable!(),
-        };
         let (server, client) = tokio::time::timeout(Duration::from_secs(3), async {
-            tokio::join!(listener.accept(), connector.connect())
+            match protocol {
+                "tcp" => {
+                    let mut dialer = runtime_rpc_dialer(url);
+                    tokio::join!(listener.accept(), dialer.connect())
+                }
+                "udp" => {
+                    let mut dialer = runtime_udp_tunnel_dialer(url);
+                    tokio::join!(listener.accept(), dialer.connect())
+                }
+                _ => unreachable!(),
+            }
         })
         .await
         .unwrap();
