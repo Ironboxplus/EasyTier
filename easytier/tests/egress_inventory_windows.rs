@@ -1,15 +1,16 @@
-#![cfg(target_os = "windows")]
+#![cfg(all(target_os = "windows", feature = "mpquic"))]
 
 use std::{net::IpAddr, time::Duration};
 
-use easytier::common::{
+use easytier_core::egress::{
     egress_inventory::{EgressInventory, EgressInventoryConfig, EgressStableId, RouteError},
-    netns::NetNS,
+    platform::MpNetNs as NetNS,
 };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a real Windows host with a live routed interface"]
 async fn native_windows_route_lookup_uses_stable_interface_identity() {
+    easytier::ensure_native_mp_platform();
     let inventory = EgressInventory::start(
         NetNS::new(None),
         EgressInventoryConfig {

@@ -1,7 +1,7 @@
-#![cfg(target_os = "linux")]
+#![cfg(all(target_os = "linux", feature = "mpquic"))]
 
 use std::{
-    net::{IpAddr, Ipv4Addr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     process::Command,
     sync::Arc,
     sync::atomic::{AtomicU32, Ordering},
@@ -9,26 +9,28 @@ use std::{
 };
 
 use easytier::{
-    common::{
-        config::{ConfigLoader, TomlConfigLoader},
-        egress_inventory::{
-            EgressExclusionReason, EgressInventory, EgressInventoryConfig, EgressInventoryEvent,
-            EgressInventoryHealth, EgressInventorySnapshot, EgressKind, EgressStableId,
-            InventoryChangeCause, InventoryError, OperState, RouteError, RouteResolution,
-        },
-        netns::NetNS,
-    },
-    connector::create_connector_by_url,
-    peers::{
-        create_packet_recv_chan,
-        peer_manager::{PeerManager, RouteAlgoType},
-        rpc_service::PeerManagerRpcService,
-    },
+    common::config::{ConfigLoader, TomlConfigLoader},
+    host_runtime::native_host_runtime,
+    instance::factory::native_instance_manager,
     proto::{
         api::instance::{GetEgressInventoryRequest, PeerManageRpc, ResolveEgressRouteRequest},
         rpc_types::controller::BaseController,
     },
-    tunnel::{IpVersion, Tunnel, TunnelListener, tcp::TcpTunnelListener},
+};
+use easytier_core::{
+    connectivity::protocol::raw::{TcpTunnelDialer, TcpTunnelListener, TunnelDialer as _},
+    egress::{
+        egress_inventory::{
+            EgressExclusionReason, EgressInventory, EgressInventoryConfig, EgressInventoryEvent,
+            EgressInventoryHealth, EgressInventorySnapshot, EgressKind, EgressStableId,
+            InventoryChangeCause, InventoryError, OperState, RouteError, RouteResolution,
+            WatchMode,
+        },
+        platform::MpNetNs as NetNS,
+    },
+    management::InstanceManagementRpc,
+    packet::ZCPacket,
+    socket::{IpVersion, NetNamespace, SocketContext, SocketListener as _, tcp::TcpBindOptions},
 };
 use serial_test::serial;
 
@@ -41,6 +43,7 @@ struct RealNetns {
 
 impl RealNetns {
     fn new() -> Self {
+        easytier::ensure_native_mp_platform();
         let sequence = TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let suffix = (std::process::id() ^ sequence) & 0x00ff_ffff;
         let name = format!("etinv{suffix:06x}");
@@ -282,28 +285,38 @@ async fn current_ip_collection_does_not_reuse_stale_bind_address_after_handoff()
     namespace.remove_address("192.0.2.10/24");
     namespace.add_address("198.51.100.10/24");
 
-    let mut listener = TcpTunnelListener::new("tcp://198.51.100.10:0".parse().unwrap());
-    namespace
-        .et_netns()
-        .run_async(|| listener.listen())
+    let runtime = native_host_runtime();
+    let ctx = SocketContext::default()
+        .with_net_namespace(Some(NetNamespace::new(namespace.name.clone())));
+    let bind_addr: SocketAddr = "198.51.100.10:0".parse().unwrap();
+    let mut listener = TcpTunnelListener::new_with_bind(
+        bind_addr,
+        TcpBindOptions::default()
+            .with_context(ctx.clone())
+            .with_local_addr(Some(bind_addr))
+            .with_only_v6(true),
+        runtime.clone(),
+    );
+    listener
+        .listen()
         .await
         .expect("listener did not bind to the replacement address");
     let port = listener.local_url().port().unwrap();
     let accept = tokio::spawn(async move { listener.accept().await });
 
     let url = format!("tcp://198.51.100.10:{port}");
-    let mut connector = create_connector_by_url(&url, &global_ctx, IpVersion::V4)
+    let dialer = TcpTunnelDialer::new(url.parse().unwrap(), runtime.clone(), runtime)
+        .with_ip_version(IpVersion::V4)
+        .with_bind(TcpBindOptions::default().with_context(ctx));
+    let client = dialer
+        .connect()
         .await
-        .expect("connector creation failed");
-    let result = namespace.et_netns().run_async(|| connector.connect()).await;
-    let client =
-        result.unwrap_or_else(|error| panic!("stale bind address prevented reconnect: {error:?}"));
+        .unwrap_or_else(|error| panic!("stale bind address prevented reconnect: {error:?}"));
     let server = tokio::time::timeout(Duration::from_secs(3), accept)
         .await
         .unwrap()
         .unwrap()
         .expect("listener did not accept reconnect");
-    use easytier::tunnel::packet_def::ZCPacket;
     use futures::{SinkExt, StreamExt};
     let (mut client_recv, mut client_send) = client.split();
     let (mut server_recv, mut server_send) = server.split();
@@ -867,15 +880,20 @@ async fn peer_manager_rpc_exposes_live_inventory_and_scoped_route() {
 
     let config = TomlConfigLoader::default();
     config.set_netns(Some(namespace.name.clone()));
-    let global_ctx = Arc::new(easytier::common::global_ctx::GlobalCtx::new(config));
-    let (packet_tx, _packet_rx) = create_packet_recv_chan();
-    let peer_manager = Arc::new(PeerManager::new(RouteAlgoType::Ospf, global_ctx, packet_tx));
-    peer_manager
-        .start_egress_inventory()
+    let mut flags = config.get_flags();
+    flags.no_tun = true;
+    flags.disable_upnp = true;
+    config.set_flags(flags);
+    config.set_listeners(vec![]);
+    let manager = Arc::new(native_instance_manager());
+    let instance = manager
+        .create(config, ())
+        .expect("failed to create instance for egress inventory RPC");
+    instance
+        .start()
         .await
-        .expect("peer manager failed to start egress inventory");
-
-    let service = PeerManagerRpcService::new(peer_manager.clone());
+        .expect("failed to start instance for egress inventory RPC");
+    let service = InstanceManagementRpc::new(manager.clone());
     let response = service
         .get_egress_inventory(
             BaseController::default(),
@@ -888,10 +906,7 @@ async fn peer_manager_rpc_exposes_live_inventory_and_scoped_route() {
         serde_json::from_str(&response.snapshot_json).expect("invalid inventory RPC JSON");
     let health: EgressInventoryHealth =
         serde_json::from_str(&response.health_json).expect("invalid inventory health RPC JSON");
-    assert_eq!(
-        health.watch_mode,
-        easytier::common::egress_inventory::WatchMode::Native
-    );
+    assert_eq!(health.watch_mode, WatchMode::Native);
     assert_eq!(health.consecutive_watch_failures, 0);
     assert_eq!(health.consecutive_refresh_failures, 0);
     assert!(health.last_successful_reconcile_unix_ms > 0);

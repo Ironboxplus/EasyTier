@@ -839,7 +839,9 @@ jobs:
             exec python3 '$PWD/tests/blackbox/s3.py' --bin '$PWD/bin' --out '$PWD/out' $extra ${{ matrix.scenario }}"
       - name: Verdict
         if: always()
-        run: cat out/results.txt || true
+        run: |
+          sudo chmod -R a+rX out || true
+          cat out/results.txt || true
       - uses: actions/upload-artifact@v5
         if: always()
         with:
@@ -948,7 +950,9 @@ jobs:
             exec python3 '$PWD/et/tests/ui-e2e/ui_e2e.py' --bin '$PWD/bin' --out '$PWD/out' s35_ui_e2e"
       - name: Verdict
         if: always()
-        run: cat out/results.txt || true
+        run: |
+          sudo chmod -R a+rX out || true
+          cat out/results.txt || true
       - uses: actions/upload-artifact@v5
         if: always()
         with:

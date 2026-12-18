@@ -241,6 +241,11 @@ pub(crate) struct FakeTcpSocket {
     socket: Arc<stack::Socket>,
     read_state: FakeTcpReadState,
     transport_label: String,
+    /// `true` once we observe a peer using post-#2451 payload-only length in
+    /// `TCPTunnelHeader.len` (so we reply in kind). Default `false` speaks the
+    /// pre-#2451 inclusive length expected by official v2.4.5/v2.6.x and fork
+    /// `e8b382a8` FakeTCP servers, while `poll_read` accepts both formats.
+    peer_uses_v27_len: std::sync::atomic::AtomicBool,
     _lifetime_guard: Box<dyn Send + Sync>,
 }
 
@@ -253,9 +258,48 @@ impl FakeTcpSocket {
             socket: Arc::new(socket),
             read_state: FakeTcpReadState::Buffered(BytesMut::new()),
             transport_label,
+            peer_uses_v27_len: std::sync::atomic::AtomicBool::new(false),
             _lifetime_guard: Box::new(lifetime_guard),
         }
     }
+}
+
+/// Minimum length of a `ZCPacketType::TCP` frame on the wire
+/// (`TCP_TUNNEL_HEADER_SIZE` (4) + `PEER_MANAGER_HEADER_SIZE` (16)).
+const MIN_ZCPACKET_TCP_WIRE_LEN: usize = 20;
+
+/// Normalize an incoming FakeTCP segment's 4-byte `TCPTunnelHeader.len` from
+/// pre-#2451 inclusive length (`len == seg.len()`) to the payload-only length
+/// (`seg.len() - 4`) expected by `FramedReader`. Returns `true` if the segment
+/// instead already carried the post-#2451 payload-only length.
+fn normalize_incoming_faketcp_frame_len(buffer: &mut [u8]) -> bool {
+    if buffer.len() < MIN_ZCPACKET_TCP_WIRE_LEN {
+        return false;
+    }
+    let declared = u32::from_le_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]) as usize;
+    if declared == buffer.len() {
+        let payload_len = (buffer.len() - 4) as u32;
+        buffer[..4].copy_from_slice(&payload_len.to_le_bytes());
+        false
+    } else {
+        declared + 4 == buffer.len()
+    }
+}
+
+/// Convert an outgoing `FramedWriter` frame (`declared + 4 == buf.len()`) to
+/// pre-#2451 inclusive length (`declared == buf.len()`) unless the peer has
+/// already spoken post-#2451 payload-only framing.
+fn encode_outgoing_faketcp_frame_len(buffer: &[u8], peer_uses_v27_len: bool) -> Option<Vec<u8>> {
+    if peer_uses_v27_len || buffer.len() < MIN_ZCPACKET_TCP_WIRE_LEN {
+        return None;
+    }
+    let declared = u32::from_le_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]) as usize;
+    if declared + 4 != buffer.len() {
+        return None;
+    }
+    let mut rewritten = buffer.to_vec();
+    rewritten[..4].copy_from_slice(&(buffer.len() as u32).to_le_bytes());
+    Some(rewritten)
 }
 
 impl AsyncRead for FakeTcpSocket {
@@ -282,7 +326,11 @@ impl AsyncRead for FakeTcpSocket {
                     }));
                 }
                 FakeTcpReadState::Receiving(mut receive) => match receive.as_mut().poll(context) {
-                    Poll::Ready(Some(buffer)) => {
+                    Poll::Ready(Some(mut buffer)) => {
+                        if normalize_incoming_faketcp_frame_len(&mut buffer) {
+                            this.peer_uses_v27_len
+                                .store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
                         this.read_state = FakeTcpReadState::Buffered(buffer);
                     }
                     Poll::Ready(None) => {
@@ -306,12 +354,17 @@ impl AsyncWrite for FakeTcpSocket {
         _context: &mut TaskContext<'_>,
         buffer: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.socket.try_send(buffer).is_none() {
+        let peer_uses_v27 = self
+            .peer_uses_v27_len
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let rewritten = encode_outgoing_faketcp_frame_len(buffer, peer_uses_v27);
+        let wire = rewritten.as_deref().unwrap_or(buffer);
+        if self.socket.try_send(wire).is_none() {
             // Preserve FakeTCP's existing lossy send behavior. A temporary
             // driver lock conflict is indistinguishable from a closed stack
             // here, and the former must not tear down the peer connection.
             tracing::trace!(
-                len = buffer.len(),
+                len = wire.len(),
                 "FakeTCP socket dropped an outgoing frame"
             );
         }
@@ -507,6 +560,33 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
+
+    #[test]
+    fn faketcp_frame_len_compat_normalizes_legacy_and_v27_headers() {
+        // Legacy pre-#2451 frame: declared len == total frame length (28).
+        let mut legacy = vec![0u8; 28];
+        legacy[..4].copy_from_slice(&28u32.to_le_bytes());
+        assert!(!normalize_incoming_faketcp_frame_len(&mut legacy));
+        assert_eq!(u32::from_le_bytes(legacy[..4].try_into().unwrap()), 24);
+
+        // Post-#2451 frame: declared len == payload length (24 = 28 - 4).
+        let mut v27 = vec![0u8; 28];
+        v27[..4].copy_from_slice(&24u32.to_le_bytes());
+        assert!(normalize_incoming_faketcp_frame_len(&mut v27));
+        assert_eq!(u32::from_le_bytes(v27[..4].try_into().unwrap()), 24);
+
+        // Outgoing defaults to legacy inclusive length (28) unless peer spoke v2.7.
+        let encoded_legacy = encode_outgoing_faketcp_frame_len(&v27, false).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(encoded_legacy[..4].try_into().unwrap()),
+            28
+        );
+        assert!(encode_outgoing_faketcp_frame_len(&v27, true).is_none());
+        // Short raw buffers (e.g. "ping") are untouched.
+        let mut short = b"ping".to_vec();
+        assert!(!normalize_incoming_faketcp_frame_len(&mut short));
+        assert!(encode_outgoing_faketcp_frame_len(b"ping", false).is_none());
+    }
 
     #[tokio::test]
     async fn faketcp_socket_pingpong() {

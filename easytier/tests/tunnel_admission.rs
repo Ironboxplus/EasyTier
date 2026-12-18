@@ -1,10 +1,12 @@
 use std::time::Duration;
 
-use easytier::tunnel::{
-    Tunnel, TunnelError,
-    mpsc::{MpscTunnel, MpscTunnelSender},
-    packet_def::ZCPacket,
-    ring::create_ring_tunnel_pair,
+use easytier_core::{
+    packet::ZCPacket,
+    tunnel::{
+        Tunnel, TunnelError,
+        mpsc::{MpscTunnel, MpscTunnelSender},
+        ring::create_ring_tunnel_pair,
+    },
 };
 use futures::StreamExt;
 
@@ -194,8 +196,8 @@ impl Tunnel for FlushTunnel {
     fn split(
         &self,
     ) -> (
-        std::pin::Pin<Box<dyn easytier::tunnel::ZCPacketStream>>,
-        std::pin::Pin<Box<dyn easytier::tunnel::ZCPacketSink>>,
+        std::pin::Pin<Box<dyn easytier_core::tunnel::ZCPacketStream>>,
+        std::pin::Pin<Box<dyn easytier_core::tunnel::ZCPacketSink>>,
     ) {
         (
             Box::pin(futures::stream::empty()),

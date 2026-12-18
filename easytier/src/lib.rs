@@ -5,9 +5,16 @@ use clap_complete::{Generator, Shell};
 
 mod arch;
 mod gateway;
-mod host_runtime;
+pub mod host_runtime;
 pub mod instance;
 mod vpn_portal;
+
+/// Ensure the native host runtime (and its `HostMpPlatform` when `mpquic` is
+/// enabled) is initialized. Useful in integration tests that invoke
+/// `easytier-core` APIs directly without constructing a full `NativeCoreInstance`.
+pub fn ensure_native_mp_platform() {
+    let _ = host_runtime::native_host_runtime();
+}
 
 pub mod common;
 #[cfg(feature = "management")]

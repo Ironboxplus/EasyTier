@@ -1,9 +1,10 @@
-#![cfg(target_os = "linux")]
+#![cfg(all(target_os = "linux", feature = "mpquic"))]
 
 //! Connecting reads the event-driven interface inventory instead of
 //! enumerating interfaces per attempt. Needs root (`ip netns`).
 
 use std::{
+    net::SocketAddr,
     process::Command,
     sync::Arc,
     sync::atomic::{AtomicU32, Ordering},
@@ -13,13 +14,20 @@ use std::{
 use easytier::{
     common::{
         config::{ConfigLoader, TomlConfigLoader},
-        egress_inventory::{EgressInventory, EgressInventoryConfig},
         global_ctx::{ArcGlobalCtx, GlobalCtx},
         netns::NetNS,
         network::interface_enumeration_count,
     },
-    connector::create_connector_by_url,
-    tunnel::{IpVersion, Tunnel, TunnelError, TunnelListener, tcp::TcpTunnelListener},
+    host_runtime::native_host_runtime,
+};
+use easytier_core::{
+    connectivity::protocol::raw::{TcpTunnelDialer, TcpTunnelListener, TunnelDialer as _},
+    egress::{
+        egress_inventory::{EgressInventory, EgressInventoryConfig},
+        platform::MpNetNs,
+    },
+    socket::{IpVersion, NetNamespace, SocketContext, SocketListener as _, tcp::TcpBindOptions},
+    tunnel::{Tunnel, TunnelError},
 };
 use serial_test::serial;
 
@@ -120,24 +128,38 @@ fn run_ip(args: &[&str]) {
 }
 
 async fn global_ctx_with_inventory(namespace: &RealNetns) -> ArcGlobalCtx {
+    easytier::ensure_native_mp_platform();
     let config = TomlConfigLoader::default();
     config.set_netns(Some(namespace.name.clone()));
     let global_ctx = Arc::new(GlobalCtx::new(config));
-    let inventory = EgressInventory::start(namespace.et_netns(), EgressInventoryConfig::default())
-        .await
-        .expect("inventory start failed");
-    global_ctx.set_egress_inventory(inventory);
+    let inventory = EgressInventory::start(
+        MpNetNs::new(Some(namespace.name.clone())),
+        EgressInventoryConfig::default(),
+    )
+    .await
+    .expect("inventory start failed");
+    easytier::common::network::register_egress_inventory(
+        Some(namespace.name.clone()),
+        Arc::new(inventory),
+    );
     global_ctx
 }
 
 /// Listen on `addr` inside the namespace and keep every accepted tunnel open.
 async fn listen_and_hold(namespace: &RealNetns, addr: &str) -> u16 {
-    let mut listener = TcpTunnelListener::new(format!("tcp://{addr}:0").parse().unwrap());
-    namespace
-        .et_netns()
-        .run_async(|| listener.listen())
-        .await
-        .expect("listener did not bind");
+    let runtime = native_host_runtime();
+    let bind_addr: SocketAddr = format!("{addr}:0").parse().unwrap();
+    let ctx = SocketContext::default()
+        .with_net_namespace(Some(NetNamespace::new(namespace.name.clone())));
+    let mut listener = TcpTunnelListener::new_with_bind(
+        bind_addr,
+        TcpBindOptions::default()
+            .with_context(ctx)
+            .with_local_addr(Some(bind_addr))
+            .with_only_v6(true),
+        runtime,
+    );
+    listener.listen().await.expect("listener did not bind");
     let port = listener.local_url().port().unwrap();
     tokio::spawn(async move {
         let mut held = Vec::new();
@@ -150,13 +172,19 @@ async fn listen_and_hold(namespace: &RealNetns, addr: &str) -> u16 {
 
 async fn connect_once(
     namespace: &RealNetns,
-    global_ctx: &ArcGlobalCtx,
+    _global_ctx: &ArcGlobalCtx,
     url: &str,
 ) -> Result<Box<dyn Tunnel>, TunnelError> {
-    let mut connector = create_connector_by_url(url, global_ctx, IpVersion::V4)
+    let runtime = native_host_runtime();
+    let ctx = SocketContext::default()
+        .with_net_namespace(Some(NetNamespace::new(namespace.name.clone())));
+    let dialer = TcpTunnelDialer::new(url.parse().unwrap(), runtime.clone(), runtime)
+        .with_ip_version(IpVersion::V4)
+        .with_bind(TcpBindOptions::default().with_context(ctx));
+    dialer
+        .connect()
         .await
-        .expect("connector creation failed");
-    namespace.et_netns().run_async(|| connector.connect()).await
+        .map_err(|e| TunnelError::InternalError(format!("{e:#}")))
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
