@@ -149,6 +149,7 @@ const HOT_BUILDERS: Record<string, Builder> = {
   },
   mapped_listeners: urlPatch('mapped_listeners'),
   peer_urls: urlPatch('connectors'),
+  peers: () => {},
   ipv6_public_addr_provider: boolPatch('ipv6_public_addr_provider'),
   ipv6_public_addr_auto: boolPatch('ipv6_public_addr_auto'),
   ipv6_public_addr_prefix: (c, patch) => {

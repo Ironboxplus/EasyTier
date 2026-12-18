@@ -23,7 +23,7 @@ function edited(edit: (config: NetworkConfig) => void): NetworkConfig {
 
 const hotFields = new Set<string>()
 // Hot in the table, but the form only shows them: `peer_urls` carries what they mean.
-const NO_PATCH_PART = new Set(['networking_method', 'public_server_url'])
+const NO_PATCH_PART = new Set(['networking_method', 'public_server_url', 'peers'])
 
 /** One hot field: the patch is exactly `expected`, and nothing needs a restart. */
 function hot(field: string, edit: (config: NetworkConfig) => void, expected: Record<string, unknown>, from?: (config: NetworkConfig) => void) {

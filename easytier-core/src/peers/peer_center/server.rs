@@ -158,7 +158,13 @@ mod tests {
         let mut peers = PeerInfoForGlobalMap::default();
         peers
             .direct_peers
-            .insert(100, DirectConnectedPeerInfo { latency_ms: 3 });
+            .insert(
+                100,
+                DirectConnectedPeerInfo {
+                    latency_ms: 3,
+                    est_bw_bps: None,
+                },
+            );
 
         server
             .report_peers(
@@ -190,7 +196,13 @@ mod tests {
         let mut peers = PeerInfoForGlobalMap::default();
         peers
             .direct_peers
-            .insert(101, DirectConnectedPeerInfo { latency_ms: 5 });
+            .insert(
+                101,
+                DirectConnectedPeerInfo {
+                    latency_ms: 5,
+                    est_bw_bps: None,
+                },
+            );
 
         server_a
             .report_peers(
@@ -228,7 +240,13 @@ mod tests {
         let mut peers = PeerInfoForGlobalMap::default();
         peers
             .direct_peers
-            .insert(100, DirectConnectedPeerInfo { latency_ms: 3 });
+            .insert(
+                100,
+                DirectConnectedPeerInfo {
+                    latency_ms: 3,
+                    est_bw_bps: None,
+                },
+            );
         server
             .report_peers(
                 BaseController::default(),
@@ -285,7 +303,13 @@ mod tests {
         let mut peers = PeerInfoForGlobalMap::default();
         peers
             .direct_peers
-            .insert(100, DirectConnectedPeerInfo { latency_ms: 3 });
+            .insert(
+                100,
+                DirectConnectedPeerInfo {
+                    latency_ms: 3,
+                    est_bw_bps: None,
+                },
+            );
         server
             .report_peers(
                 BaseController::default(),
@@ -307,7 +331,13 @@ mod tests {
         let mut peers = PeerInfoForGlobalMap::default();
         peers
             .direct_peers
-            .insert(100, DirectConnectedPeerInfo { latency_ms: 30 });
+            .insert(
+                100,
+                DirectConnectedPeerInfo {
+                    latency_ms: 30,
+                    est_bw_bps: None,
+                },
+            );
         server
             .report_peers(
                 BaseController::default(),
@@ -340,7 +370,13 @@ mod tests {
         let mut peers = PeerInfoForGlobalMap::default();
         peers
             .direct_peers
-            .insert(100, DirectConnectedPeerInfo { latency_ms: 3 });
+            .insert(
+                100,
+                DirectConnectedPeerInfo {
+                    latency_ms: 3,
+                    est_bw_bps: None,
+                },
+            );
         server
             .report_peers(
                 BaseController::default(),

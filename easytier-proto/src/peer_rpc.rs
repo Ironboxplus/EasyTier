@@ -123,6 +123,7 @@ impl From<Vec<crate::api::instance::PeerInfo>> for PeerInfoForGlobalMap {
 
             let dp_info = DirectConnectedPeerInfo {
                 latency_ms: std::cmp::max(1, (min_lat as u32 / 1000) as i32),
+                est_bw_bps: None,
             };
 
             peer_map.insert(peer.peer_id, dp_info);

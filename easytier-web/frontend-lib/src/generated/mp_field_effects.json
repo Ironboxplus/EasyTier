@@ -101,6 +101,7 @@
   "networking_method": "hot",
   "public_server_url": "hot",
   "peer_urls": "hot",
+  "peers": "hot",
   "proxy_cidrs": "hot",
   "enable_manual_routes": "hot",
   "routes": "hot",

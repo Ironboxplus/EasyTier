@@ -499,6 +499,7 @@ pub const FIELD_EFFECTS: &[(&str, FieldEffect)] = &[
     ("networking_method", FieldEffect::Hot),
     ("public_server_url", FieldEffect::Hot),
     ("peer_urls", FieldEffect::Hot),
+    ("peers", FieldEffect::Hot),
     ("proxy_cidrs", FieldEffect::Hot),
     ("enable_manual_routes", FieldEffect::Hot),
     ("routes", FieldEffect::Hot),

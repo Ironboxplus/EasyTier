@@ -426,6 +426,7 @@ watch(() => props.curNetworkInst?.instance_id, async (instanceId, _, onCleanup) 
     clearTimeout(refreshTimer)
   })
   const refresh = async () => {
+    if (!props.api?.get_network_config) return
     try {
       const config = await props.api.get_network_config(instanceId)
       if (active) networkConfig.value = config

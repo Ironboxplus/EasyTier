@@ -159,12 +159,6 @@ const compressionOptions = [
   { label: 'None', value: CompressionAlgoPb.None },
   { label: 'Zstd', value: CompressionAlgoPb.Zstd },
 ]
-const secureModeEnabled = computed({
-  get: () => curNetwork.value.secure_mode?.enabled === true,
-  set: (value: boolean) => {
-    curNetwork.value.secure_mode = value ? { enabled: true } : undefined
-  },
-})
 
 const editingPortForward = ref(false);
 const editingPortForwardIndex = ref(-1);
