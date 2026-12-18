@@ -7,7 +7,10 @@ use std::{
 };
 
 use bytes::BytesMut;
-use easytier_core::tunnel::{TunnelError, datagram_carrier::tcp_ip_header_overhead, mpquic::MpDatagramPath};
+use easytier_core::tunnel::{
+    TunnelError,
+    datagram_carrier::{DatagramCarrier as MpDatagramPath, tcp_ip_header_overhead},
+};
 use tokio::net::TcpStream;
 #[cfg(not(windows))]
 use tokio::io::AsyncReadExt;
@@ -271,7 +274,7 @@ pub(crate) async fn mp_datagram_path_from_tcp_stream(
             error: error.into(),
         })?;
     let stream = reservation.stream.as_ref().unwrap();
-    let stack = Arc::new(stack::Stack::new(tun.clone(), local_ip, local_ip6, mac));
+    let stack = Arc::new(stack::Stack::new(tun.clone(), mac));
     let Some(socket) =
         stack.try_alloc_established_socket(local_addr, remote_addr, stack::State::Established)
     else {

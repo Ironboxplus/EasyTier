@@ -3605,13 +3605,63 @@ mod tests {
                 .contains("session establishment timed out")
         );
     }
-    use crate::tunnel::TunnelConnector;
-    use crate::tunnel::common::tests::{_tunnel_bench, _tunnel_pingpong};
     use crate::egress::egress_inventory::EgressStableId;
     use crate::egress::transport_quality::rate::WireBitrate;
     use crate::egress::transport_quality::{EgressDirection, EgressScope};
     use crate::packet::ZCPacket;
     use futures::{SinkExt, StreamExt};
+
+    async fn _tunnel_pingpong(
+        mut listener: MpQuicTunnelListener,
+        mut connector: MpQuicTunnelConnector,
+    ) {
+        listener.listen().await.unwrap();
+        let server = tokio::spawn(async move {
+            let tun = listener.accept().await.unwrap();
+            let (mut recv, mut send) = tun.split();
+            for _ in 0..8 {
+                let pkt = recv.next().await.unwrap().unwrap();
+                send.send(pkt).await.unwrap();
+            }
+        });
+        let tun = connector.connect().await.unwrap();
+        let (mut recv, mut send) = tun.split();
+        for i in 0u8..8 {
+            let payload = vec![i; 64];
+            send.send(ZCPacket::new_with_payload(&payload))
+                .await
+                .unwrap();
+            let echoed = recv.next().await.unwrap().unwrap();
+            assert_eq!(echoed.payload(), payload.as_slice());
+        }
+        server.await.unwrap();
+    }
+
+    async fn _tunnel_bench(
+        mut listener: MpQuicTunnelListener,
+        mut connector: MpQuicTunnelConnector,
+    ) {
+        listener.listen().await.unwrap();
+        let server = tokio::spawn(async move {
+            let tun = listener.accept().await.unwrap();
+            let (mut recv, mut send) = tun.split();
+            for _ in 0..32 {
+                let pkt = recv.next().await.unwrap().unwrap();
+                send.send(pkt).await.unwrap();
+            }
+        });
+        let tun = connector.connect().await.unwrap();
+        let (mut recv, mut send) = tun.split();
+        let payload = vec![0x5au8; 1024];
+        for _ in 0..32 {
+            send.send(ZCPacket::new_with_payload(&payload))
+                .await
+                .unwrap();
+            let echoed = recv.next().await.unwrap().unwrap();
+            assert_eq!(echoed.payload().len(), payload.len());
+        }
+        server.await.unwrap();
+    }
     use sha2::{Digest, Sha256};
     use std::sync::{LazyLock, Mutex};
     use tokio::runtime::{Builder, Runtime};
@@ -5971,10 +6021,6 @@ mod tests {
             first_error.map_or(Ok(seen.len()), Err)
         }
 
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-            .with_test_writer()
-            .try_init();
         RUNTIME.block_on(async {
             let policy = dp_policy(crate::proto::common::MpDataPlaneConfig {
                 enabled: true,
@@ -8362,8 +8408,33 @@ mod tests {
     mod greybox {
         use super::*;
         use crate::egress::platform::MpNetNs as NetNS;
-        use crate::tests::{create_netns, del_netns, get_host_veth_name};
         use crate::tunnel::mp_dataplane::TrafficClass;
+
+        fn get_host_veth_name(ns_name: &str) -> String {
+            format!("veth_{ns_name}")
+        }
+
+        fn del_netns(name: &str) {
+            let _ = std::process::Command::new("ip")
+                .args(["netns", "del", name])
+                .status();
+            let _ = std::process::Command::new("ip")
+                .args(["link", "del", &get_host_veth_name(name)])
+                .status();
+        }
+
+        fn create_netns(name: &str, ip: &str) {
+            del_netns(name);
+            let host_veth = get_host_veth_name(name);
+            let peer_veth = format!("veth_{name}_p");
+            run(&["ip", "netns", "add", name]);
+            run(&["ip", "link", "add", &host_veth, "type", "veth", "peer", "name", &peer_veth]);
+            run(&["ip", "link", "set", &peer_veth, "netns", name]);
+            run(&["ip", "netns", "exec", name, "ip", "link", "set", "lo", "up"]);
+            run(&["ip", "netns", "exec", name, "ip", "addr", "add", ip, "dev", &peer_veth]);
+            run(&["ip", "netns", "exec", name, "ip", "link", "set", &peer_veth, "up"]);
+            run(&["ip", "link", "set", &host_veth, "up"]);
+        }
         use std::net::IpAddr;
         use std::time::Duration;
 

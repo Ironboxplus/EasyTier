@@ -54,6 +54,14 @@ pub fn remove_retired_mp_fields(mp: &mut serde_json::Map<String, serde_json::Val
     }
 }
 
+pub fn gen_default_flags() -> crate::proto::common::Flags {
+    crate::proto::common::Flags {
+        tcp_hole_punch_mode: "auto".to_owned(),
+        mp: Some(gen_default_mp_config()),
+        ..Default::default()
+    }
+}
+
 pub fn gen_default_mp_config() -> MpConfig {
     MpConfig {
         enabled: false,

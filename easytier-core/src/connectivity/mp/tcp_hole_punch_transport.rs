@@ -321,7 +321,7 @@ mod tests {
         UpgradeContext {
             role,
             peer_id: 1,
-            #[cfg(all(feature = "faketcp", feature = "mpquic"))]
+            #[cfg(feature = "mpquic")]
             sessions: None,
         }
     }

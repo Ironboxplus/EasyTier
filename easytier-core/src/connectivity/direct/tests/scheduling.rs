@@ -194,6 +194,8 @@ fn connector(
         options: DirectConnectorOptions::default(),
         listener_blacklist: ExpiringSet::default(),
         peer_blacklist: ExpiringSet::default(),
+        #[cfg(feature = "mpquic")]
+        udp_direct_retry: dashmap::DashMap::new(),
     });
     (data, protocol, receiver)
 }

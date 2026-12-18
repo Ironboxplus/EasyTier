@@ -333,25 +333,18 @@ pub(crate) fn interface_mtu(name: &str) -> Option<u32> {
 }
 
 #[cfg(unix)]
-pub(crate) fn interface_link_state(
-    interface: &pnet::datalink::NetworkInterface,
-) -> InterfaceLinkState {
-    // Informational in the inventory.
-    let mtu = interface_mtu(&interface.name);
+pub(crate) fn interface_link_state_by_name(name: &str) -> InterfaceLinkState {
     InterfaceLinkState {
-        up: interface.is_up(),
-        running: interface.is_running(),
-        loopback: interface.is_loopback(),
-        mtu,
+        up: true,
+        running: true,
+        loopback: name == "lo" || name == "lo0",
+        mtu: interface_mtu(name),
     }
 }
 
-/// pnet/network-interface carry no flags on Windows; ask the interface table.
 #[cfg(target_os = "windows")]
-pub(crate) fn interface_link_state(
-    interface: &pnet::datalink::NetworkInterface,
-) -> InterfaceLinkState {
-    let row = win::luid::InterfaceLuid::luid_from_index(interface.index)
+pub(crate) fn interface_link_state_by_index(index: u32) -> InterfaceLinkState {
+    let row = win::luid::InterfaceLuid::luid_from_index(index)
         .and_then(|luid| luid.get_interface());
     match row {
         Ok(row) => {
@@ -370,18 +363,6 @@ pub(crate) fn interface_link_state(
             loopback: false,
             mtu: None,
         },
-    }
-}
-
-#[cfg(not(any(unix, target_os = "windows")))]
-pub(crate) fn interface_link_state(
-    interface: &pnet::datalink::NetworkInterface,
-) -> InterfaceLinkState {
-    InterfaceLinkState {
-        up: interface.is_up(),
-        running: interface.is_up(),
-        loopback: interface.is_loopback(),
-        mtu: None,
     }
 }
 

@@ -8894,20 +8894,20 @@ mod tests {
             config_b,
             test_egress_quality_manager(),
         ));
-        let make_mock_ctx = || {
+        let make_mock_ctx = || -> crate::peers::context::ArcPeerContext {
             let store = crate::config::runtime::CoreRuntimeConfigStore::new(
                 crate::config::runtime::CoreRuntimeConfig::default(),
-                Arc::new(crate::config::runtime::PeerRuntimeSnapshot::default()),
+                Arc::new(crate::config::peers::PeerRuntimeSnapshot::default()),
             );
-            crate::peers::context::CorePeerContext::new(
+            Arc::new(crate::peers::context::CorePeerContext::new(
                 store,
                 Arc::new(()),
                 crate::peers::context::CorePeerContextAdapters {
                     stun_info_source: None,
-                    events: Arc::new(crate::events::NoopCoreEventSink),
+                    events: Arc::new(()),
                     credential_storage: None,
                 },
-            )
+            ))
         };
         let global_a = make_mock_ctx();
         let global_b = make_mock_ctx();

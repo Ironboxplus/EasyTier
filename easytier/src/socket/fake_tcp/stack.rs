@@ -297,24 +297,21 @@ impl Socket {
             let Some((src_mac, _, ip, tcp)) = parse_ip_packet(&packet) else {
                 continue;
             };
-            if tcp.get_flags() & (tcp::TcpFlags::RST | tcp::TcpFlags::FIN) != 0 {
+            if tcp.rst() || tcp.fin() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::ConnectionAborted,
                     "punched TCP connection closed during takeover",
                 ));
             }
-            if tcp.get_flags() & tcp::TcpFlags::ACK == 0
-                || tcp.get_flags() & tcp::TcpFlags::SYN != 0
-            {
+            if !tcp.ack() || tcp.syn() {
                 continue;
             }
-            if ip.get_source() == self.local_addr.ip() && tcp.get_source() == self.local_addr.port()
-            {
+            if ip.get_source() == self.local_addr.ip() && tcp.src_port() == self.local_addr.port() {
                 // The kernel's ACK is RCV.NXT even when this packet is a
                 // keepalive with SEG.SEQ=SND.NXT-1 (RFC 9293 section 3.8.4).
-                receive_next = Some(tcp.get_acknowledgement());
+                receive_next = Some(tcp.ack_number().0 as u32);
             } else {
-                send_next = Some(tcp.get_acknowledgement());
+                send_next = Some(tcp.ack_number().0 as u32);
                 remote_mac = Some(src_mac);
                 if pending.len() == MPMC_BUFFER_LEN {
                     return Err(std::io::Error::other(
@@ -371,7 +368,7 @@ impl Socket {
                     // Native packets copied during learning can still be in
                     // the queue when the full ownership guard is installed.
                     if ip_packet.get_source() == self.local_addr.ip()
-                        && tcp_packet.get_source() == self.local_addr.port()
+                        && tcp_packet.src_port() == self.local_addr.port()
                     {
                         continue;
                     }
@@ -854,7 +851,7 @@ mod tests {
             socket.local_addr,
             seq,
             ack,
-            tcp::TcpFlags::ACK,
+            TCP_FLAG_ACK,
             Some(payload),
         )
     }
@@ -867,7 +864,7 @@ mod tests {
             socket.remote_addr,
             99,
             receive_next,
-            tcp::TcpFlags::ACK,
+            TCP_FLAG_ACK,
             Some(&[0]),
         )
     }
@@ -1104,8 +1101,8 @@ mod tests {
         let sent = tun.0.lock().unwrap();
         assert_eq!(sent.len(), 1);
         assert_eq!(
-            parse_ip_packet(&sent[0]).unwrap().3.get_flags(),
-            tcp::TcpFlags::RST
+            tcp_flags(&parse_ip_packet(&sent[0]).unwrap().3),
+            TCP_FLAG_RST
         );
     }
 

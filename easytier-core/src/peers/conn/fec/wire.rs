@@ -206,7 +206,8 @@ mod tests {
             | PacketType::RelayHandshake
             | PacketType::RelayHandshakeAck
             | PacketType::DataWithKcpSrcModified
-            | PacketType::DataWithQuicSrcModified => assert!((kind as u8) < SOURCE),
+            | PacketType::DataWithQuicSrcModified
+            | PacketType::MpRelayDatagram => assert!((kind as u8) < SOURCE),
         };
         for kind in [
             PacketType::Invalid,

@@ -705,6 +705,9 @@ mod tests {
                 force_new: true,
                 prefer_port_mapping: false,
                 transaction_id: Some(0),
+                use_mp: false,
+                requester_peer_id: 0,
+                mp_provider: String::new(),
             }),
             domain_request
         );
