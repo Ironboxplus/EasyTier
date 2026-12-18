@@ -5423,6 +5423,234 @@ mod tests {
             server_handle.shutdown();
         });
     }
+
+    #[test]
+    fn driver_shutdown_aborts_recv_tasks_and_releases_carriers() {
+        RUNTIME.block_on(async {
+            let (client_path, client_addr, server_path, server_addr) = real_udp_path_pair().await;
+            let client_weak = Arc::downgrade(&client_path);
+            let server_weak = Arc::downgrade(&server_path);
+
+            let server_task = tokio::spawn(async move {
+                session_from_datagram_paths_with_config(
+                    true,
+                    vec![(server_path, None)],
+                    client_addr,
+                    format!("mpquic://{client_addr}").parse().unwrap(),
+                    "mpquic",
+                    MpQuicSessionConfig::default(),
+                    EgressQualityManager::new(EgressQualityConfig::default()),
+                    None,
+                )
+                .await
+            });
+            let (client_tunnel, client_handle) = session_from_datagram_paths_with_config(
+                false,
+                vec![(client_path, None)],
+                server_addr,
+                format!("mpquic://{server_addr}").parse().unwrap(),
+                "mpquic",
+                MpQuicSessionConfig::default(),
+                EgressQualityManager::new(EgressQualityConfig::default()),
+                None,
+            )
+            .await
+            .unwrap();
+            let (server_tunnel, server_handle) = server_task.await.unwrap().unwrap();
+
+            client_handle.shutdown();
+            server_handle.shutdown();
+            drop(client_tunnel);
+            drop(server_tunnel);
+            drop(client_handle);
+            drop(server_handle);
+
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+            while (client_weak.strong_count() > 0 || server_weak.strong_count() > 0)
+                && tokio::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            assert_eq!(
+                client_weak.strong_count(),
+                0,
+                "client carrier Arc must be released immediately on driver shutdown"
+            );
+            assert_eq!(
+                server_weak.strong_count(),
+                0,
+                "server carrier Arc must be released immediately on driver shutdown"
+            );
+        });
+    }
+
+    #[test]
+    fn retiring_initial_path_releases_carrier_while_second_path_lives() {
+        RUNTIME.block_on(async {
+            let (c1, c1_addr, s1, s1_addr) = real_udp_path_pair().await;
+            let (c2, c2_addr, s2, s2_addr) = real_udp_path_pair().await;
+            let c1_weak = Arc::downgrade(&c1);
+
+            let server_task = tokio::spawn(async move {
+                session_from_datagram_paths_with_config(
+                    true,
+                    vec![(s1, None)],
+                    c1_addr,
+                    format!("mpquic://{c1_addr}").parse().unwrap(),
+                    "mpquic",
+                    MpQuicSessionConfig::default(),
+                    EgressQualityManager::new(EgressQualityConfig::default()),
+                    None,
+                )
+                .await
+            });
+            let (_client_tunnel, client_handle) = session_from_datagram_paths_with_config(
+                false,
+                vec![(c1, None)],
+                s1_addr,
+                format!("mpquic://{s1_addr}").parse().unwrap(),
+                "mpquic",
+                MpQuicSessionConfig::default(),
+                EgressQualityManager::new(EgressQualityConfig::default()),
+                None,
+            )
+            .await
+            .unwrap();
+            let (_server_tunnel, server_handle) = server_task.await.unwrap().unwrap();
+
+            server_handle.add_path(s2, c2_addr, None).await.unwrap();
+            client_handle.add_path(c2, s2_addr, None).await.unwrap();
+
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let paths = client_handle.path_telemetry().await.unwrap();
+                if paths
+                    .iter()
+                    .any(|p| p.local_addr == c2_addr && p.state == tquic::PathState::Validated)
+                {
+                    break;
+                }
+                assert!(tokio::time::Instant::now() < deadline, "second path must validate");
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+
+            client_handle.remove_path(c1_addr, s1_addr).await.unwrap();
+
+            let release_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+            while c1_weak.strong_count() > 0 && tokio::time::Instant::now() < release_deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            assert_eq!(
+                c1_weak.strong_count(),
+                0,
+                "retiring the initial path must release its carrier Arc even while the session lives on path 2"
+            );
+
+            client_handle.shutdown();
+            server_handle.shutdown();
+        });
+    }
+
+    #[test]
+    fn idle_standby_path_wakes_driver_for_heartbeat_without_traffic() {
+        RUNTIME.block_on(async {
+            let (c1, c1_addr, s1, s1_addr) = real_udp_path_pair().await;
+            let (c2, c2_addr, s2, s2_addr) = real_udp_path_pair().await;
+
+            let server_task = tokio::spawn(async move {
+                session_from_datagram_paths_with_config(
+                    true,
+                    vec![(s1, None)],
+                    c1_addr,
+                    format!("mpquic://{c1_addr}").parse().unwrap(),
+                    "mpquic",
+                    MpQuicSessionConfig::default(),
+                    EgressQualityManager::new(EgressQualityConfig::default()),
+                    None,
+                )
+                .await
+            });
+            let (_client_tunnel, client_handle) = session_from_datagram_paths_with_config(
+                false,
+                vec![(c1, None)],
+                s1_addr,
+                format!("mpquic://{s1_addr}").parse().unwrap(),
+                "mpquic",
+                MpQuicSessionConfig::default(),
+                EgressQualityManager::new(EgressQualityConfig::default()),
+                None,
+            )
+            .await
+            .unwrap();
+            let (_server_tunnel, server_handle) = server_task.await.unwrap().unwrap();
+
+            server_handle.add_path(s2, c2_addr, None).await.unwrap();
+            client_handle.add_path(c2, s2_addr, None).await.unwrap();
+
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let paths = client_handle.path_telemetry().await.unwrap();
+                if paths
+                    .iter()
+                    .any(|p| p.local_addr == c2_addr && p.state == tquic::PathState::Validated)
+                {
+                    break;
+                }
+                assert!(tokio::time::Instant::now() < deadline, "second path must validate");
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+
+            client_handle
+                .set_path_targets(vec![
+                    MpPathTarget {
+                        local_addr: c1_addr,
+                        remote_addr: s1_addr,
+                        rate: None,
+                        standby: false,
+                        probe_loss: false,
+                    },
+                    MpPathTarget {
+                        local_addr: c2_addr,
+                        remote_addr: s2_addr,
+                        rate: None,
+                        standby: true,
+                        probe_loss: false,
+                    },
+                ])
+                .await
+                .unwrap();
+
+            // Let any immediate heartbeat settle, then record baseline and stay completely idle
+            // for longer than STANDBY_HEARTBEAT_INTERVAL (5 s) with zero commands or traffic.
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            let before = client_handle
+                .path_telemetry()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|p| p.local_addr == c2_addr)
+                .unwrap()
+                .sent_data_packets;
+
+            tokio::time::sleep(std::time::Duration::from_secs(7)).await;
+
+            let after = client_handle
+                .path_telemetry()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|p| p.local_addr == c2_addr)
+                .unwrap()
+                .sent_data_packets;
+            assert!(
+                after > before,
+                "idle standby path must wake the driver and send a heartbeat PING within 7s (before={before}, after={after})"
+            );
+
+            client_handle.shutdown();
+            server_handle.shutdown();
+        });
+    }
     /// A datagram carrier whose traffic can be switched off in both
     /// directions, to black-hole one path of a session.
     struct SwitchedPath {

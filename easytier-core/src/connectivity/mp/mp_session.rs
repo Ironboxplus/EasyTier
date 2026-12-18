@@ -9078,4 +9078,133 @@ mod tests {
         ));
         assert!(has_concrete_remote_endpoint("[::1]:443".parse().unwrap()));
     }
+
+    #[tokio::test]
+    async fn offer_path_spec_after_closed_session_reestablishes_when_same_key_tracked() {
+        let client_manager = MpSessionManager::new(test_egress_quality_manager());
+        let server_manager = MpSessionManager::new(test_egress_quality_manager());
+        let client_addr: std::net::SocketAddr = "127.0.0.1:41901".parse().unwrap();
+        let server_addr: std::net::SocketAddr = "127.0.0.2:41902".parse().unwrap();
+        let (client_path, server_path) = channel_path_pair(client_addr, server_addr);
+        let spec = path_spec(client_path, server_addr);
+        let key = spec.key;
+
+        // Pre-populate a closed session alongside the tracked candidate (before reap runs).
+        let mut candidates = MpCandidateTable::default();
+        candidates.upsert(spec.clone(), Instant::now());
+        candidates.set_state(&key, PathLifecycleState::AVAILABLE);
+        client_manager
+            .candidates
+            .insert(7, Arc::new(Mutex::new(candidates)));
+        client_manager.sessions.insert(
+            7,
+            Arc::new(Mutex::new(Some(Session {
+                handle: MpSessionHandle::closed_for_test(),
+                congestion_control: CongestionControlProfile::EngineDefault,
+                is_server: false,
+            }))),
+        );
+
+        let server_spec = path_spec(server_path, client_addr);
+        let server_task = tokio::spawn({
+            let server_manager = server_manager.clone();
+            async move {
+                server_manager
+                    .offer_path_spec(
+                        8,
+                        true,
+                        server_spec,
+                        format!("mpquic://{client_addr}").parse().unwrap(),
+                        "mpquic",
+                    )
+                    .await
+            }
+        });
+
+        let client_outcome = client_manager
+            .offer_path_spec(
+                7,
+                false,
+                spec,
+                format!("mpquic://{server_addr}").parse().unwrap(),
+                "mpquic",
+            )
+            .await
+            .expect("offering a tracked key on a closed session must re-establish");
+        assert!(
+            matches!(client_outcome, OfferPathResult::NewTunnel(_)),
+            "must establish a fresh tunnel instead of returning PathAdded on a closed handle"
+        );
+        let server_outcome = server_task.await.unwrap().unwrap();
+        assert!(matches!(server_outcome, OfferPathResult::NewTunnel(_)));
+    }
+
+    #[tokio::test]
+    async fn offer_path_spec_after_closed_session_reestablishes_when_new_key_offered() {
+        let client_manager = MpSessionManager::new(test_egress_quality_manager());
+        let server_manager = MpSessionManager::new(test_egress_quality_manager());
+        let old_client_addr: std::net::SocketAddr = "127.0.0.1:41911".parse().unwrap();
+        let old_server_addr: std::net::SocketAddr = "127.0.0.2:41912".parse().unwrap();
+        let (old_path, _) = channel_path_pair(old_client_addr, old_server_addr);
+        let old_spec = path_spec(old_path, old_server_addr);
+        let old_key = old_spec.key;
+
+        let mut candidates = MpCandidateTable::default();
+        candidates.upsert(old_spec, Instant::now());
+        candidates.set_state(&old_key, PathLifecycleState::AVAILABLE);
+        client_manager
+            .candidates
+            .insert(7, Arc::new(Mutex::new(candidates)));
+        client_manager.sessions.insert(
+            7,
+            Arc::new(Mutex::new(Some(Session {
+                handle: MpSessionHandle::closed_for_test(),
+                congestion_control: CongestionControlProfile::EngineDefault,
+                is_server: false,
+            }))),
+        );
+
+        let new_client_addr: std::net::SocketAddr = "127.0.0.1:41913".parse().unwrap();
+        let new_server_addr: std::net::SocketAddr = "127.0.0.2:41914".parse().unwrap();
+        let (new_client_path, new_server_path) = channel_path_pair(new_client_addr, new_server_addr);
+        let new_spec = path_spec(new_client_path, new_server_addr);
+        let new_key = new_spec.key;
+        let new_server_spec = path_spec(new_server_path, new_client_addr);
+
+        let server_task = tokio::spawn({
+            let server_manager = server_manager.clone();
+            async move {
+                server_manager
+                    .offer_path_spec(
+                        8,
+                        true,
+                        new_server_spec,
+                        format!("mpquic://{new_client_addr}").parse().unwrap(),
+                        "mpquic",
+                    )
+                    .await
+            }
+        });
+
+        let client_outcome = client_manager
+            .offer_path_spec(
+                7,
+                false,
+                new_spec,
+                format!("mpquic://{new_server_addr}").parse().unwrap(),
+                "mpquic",
+            )
+            .await
+            .expect("offering a new key on a closed session must re-establish");
+        assert!(
+            matches!(client_outcome, OfferPathResult::NewTunnel(_)),
+            "must establish a fresh tunnel instead of failing add_path_to_session and marking candidate Dead"
+        );
+        assert_ne!(
+            client_manager.candidate_state(7, &new_key).await,
+            Some(PathLifecycleState::Dead)
+        );
+        let server_outcome = server_task.await.unwrap().unwrap();
+        assert!(matches!(server_outcome, OfferPathResult::NewTunnel(_)));
+    }
 }

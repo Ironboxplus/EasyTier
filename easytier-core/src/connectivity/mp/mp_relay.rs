@@ -913,4 +913,35 @@ mod tests {
         let (len, _) = admission.carrier.recv_from(&mut buf).await.unwrap();
         assert_eq!(&buf[..len], 0u32.to_le_bytes());
     }
+
+    #[tokio::test]
+    async fn dropped_relay_carrier_allows_re_admission_for_same_identity() {
+        let client_identity = RelayPathIdentity::from_origin(101, 202, 303, 9);
+        let (transport, _outbound_rx) = RelayNextHopTransport::new();
+        let initial = RelayDatagram::from_identity(client_identity, vec![1, 2, 3]);
+
+        let first = transport.prepare_inbound(&initial, 303).await.unwrap();
+        assert!(first.created);
+        // Simulate TQUIC driver unregistering the relay path and dropping the carrier.
+        drop(first);
+
+        let deliver_err = transport
+            .deliver_inbound(RelayDatagram::from_identity(client_identity, vec![4, 5]))
+            .await
+            .expect_err("delivery to a dropped relay carrier must fail instead of silently filling a dead queue");
+        assert_eq!(deliver_err.kind(), io::ErrorKind::BrokenPipe);
+
+        let second = transport.prepare_inbound(&initial, 303).await.unwrap();
+        assert!(
+            second.created,
+            "re-offering the same relay identity after carrier drop must create a fresh path"
+        );
+        transport
+            .deliver_inbound(RelayDatagram::from_identity(client_identity, vec![7, 8, 9]))
+            .await
+            .unwrap();
+        let mut buf = [0; 3];
+        let (len, _) = second.carrier.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..len], &[7, 8, 9]);
+    }
 }
