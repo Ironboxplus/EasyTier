@@ -16,10 +16,10 @@
 //! one connection, many paths). Serving many independent peers from one server
 //! endpoint is a follow-up.
 
-use std::collections::HashMap;
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Instant;
 
@@ -29,6 +29,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot};
 
+use super::datagram_carrier::GovernedCarrier;
 use super::framed::{FramedReader, FramedWriter};
 use super::wrapper::TunnelWrapper;
 use super::{IpVersion, SplitTunnel, Tunnel, TunnelError, TunnelInfo};
@@ -1175,7 +1176,7 @@ enum DriverCommand {
         result: oneshot::Sender<Result<(), String>>,
     },
     SnapshotPaths {
-        result: oneshot::Sender<Result<Vec<MpPathTelemetry>, String>>,
+        result: oneshot::Sender<Result<MpPathSnapshot, String>>,
     },
     SetPathTargets {
         targets: Vec<MpPathTarget>,
@@ -1424,8 +1425,23 @@ pub(crate) fn path_telemetry_from_stats(
 // (a `pub` trait method) and `PeerConn::take_mp_session_handle` (a `pub`
 // fn) -- MP_SQM_PLAN.md S1.4. Its methods below stay `pub(crate)`; only the
 // type name itself needs to be nameable at those call sites' visibility.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct MpPathSnapshot {
+    pub(crate) paths: Vec<MpPathTelemetry>,
+    /// True only when every path registered on the driver was queried from
+    /// TQUIC without error, so callers may safely reconcile absent candidates.
+    pub(crate) complete: bool,
+}
+
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_session_id() -> u64 {
+    NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 #[derive(Clone)]
 pub struct MpSessionHandle {
+    session_id: u64,
     commands: mpsc::UnboundedSender<DriverCommand>,
 }
 
@@ -1434,7 +1450,10 @@ impl MpSessionHandle {
     pub(crate) fn closed_for_test() -> Self {
         let (commands, receiver) = mpsc::unbounded_channel();
         drop(receiver);
-        Self { commands }
+        Self {
+            session_id: next_session_id(),
+            commands,
+        }
     }
 
     /// A live handle whose driver refuses every `remove_path` for being the
@@ -1449,7 +1468,10 @@ impl MpSessionHandle {
                 }
             }
         });
-        Self { commands }
+        Self {
+            session_id: next_session_id(),
+            commands,
+        }
     }
 
     /// A live handle whose commands are never answered while the returned
@@ -1457,7 +1479,17 @@ impl MpSessionHandle {
     #[cfg(test)]
     pub(crate) fn unanswered_for_test() -> (Self, Box<dyn std::any::Any + Send>) {
         let (commands, receiver) = mpsc::unbounded_channel();
-        (Self { commands }, Box::new(receiver))
+        (
+            Self {
+                session_id: next_session_id(),
+                commands,
+            },
+            Box::new(receiver),
+        )
+    }
+
+    pub(crate) fn session_id(&self) -> u64 {
+        self.session_id
     }
 
     pub(crate) fn is_closed(&self) -> bool {
@@ -1511,7 +1543,7 @@ impl MpSessionHandle {
             .map_err(TunnelError::InternalError)
     }
 
-    pub(crate) async fn path_telemetry(&self) -> Result<Vec<MpPathTelemetry>, TunnelError> {
+    pub(crate) async fn path_telemetry_snapshot(&self) -> Result<MpPathSnapshot, TunnelError> {
         let (result, result_rx) = oneshot::channel();
         self.commands
             .send(DriverCommand::SnapshotPaths { result })
@@ -1522,6 +1554,12 @@ impl MpSessionHandle {
                 TunnelError::InternalError("mpquic driver dropped telemetry result".into())
             })?
             .map_err(TunnelError::InternalError)
+    }
+
+    pub(crate) async fn path_telemetry(&self) -> Result<Vec<MpPathTelemetry>, TunnelError> {
+        self.path_telemetry_snapshot()
+            .await
+            .map(|snapshot| snapshot.paths)
     }
 
     pub(crate) async fn set_path_targets(
@@ -1619,7 +1657,77 @@ impl MpSessionHandle {
 
 fn driver_command_channel() -> (MpSessionHandle, mpsc::UnboundedReceiver<DriverCommand>) {
     let (commands, command_rx) = mpsc::unbounded_channel();
-    (MpSessionHandle { commands }, command_rx)
+    (
+        MpSessionHandle {
+            session_id: next_session_id(),
+            commands,
+        },
+        command_rx,
+    )
+}
+
+/// Aggregates stream-queue AQM parameters across the distinct egresses of a
+/// session's active carriers: sums bandwidth across distinct egresses (deduped
+/// by `EgressScope`), takes max `target` / `interval`, and min `mtu`.
+/// Returns a drop-attribution carrier only when all active paths share a
+/// single egress; multi-NIC sessions track stream drops at session scope rather
+/// than mis-charging them to one NIC's CAKE stats.
+fn aggregate_stream_aqm(
+    carriers: &[Arc<GovernedCarrier>],
+) -> Option<(stream_queue::StreamAqm, Option<Arc<GovernedCarrier>>)> {
+    let mut seen_scopes = HashSet::new();
+    let mut distinct = Vec::new();
+    for carrier in carriers {
+        let scope = carrier.bottleneck().scope().clone();
+        if seen_scopes.insert(scope) {
+            distinct.push(carrier.clone());
+        }
+    }
+    let first = distinct.first()?;
+    if distinct.len() == 1 {
+        return Some((egress_cake::stream_aqm(first), Some(first.clone())));
+    }
+    let mut total_rate = 0u64;
+    let mut max_target = std::time::Duration::ZERO;
+    let mut max_interval = std::time::Duration::ZERO;
+    let mut min_mtu = u32::MAX;
+    for carrier in &distinct {
+        let aqm = egress_cake::stream_aqm(carrier);
+        total_rate = total_rate.saturating_add(aqm.rate_bytes_per_sec);
+        max_target = max_target.max(aqm.target);
+        max_interval = max_interval.max(aqm.interval);
+        min_mtu = min_mtu.min(aqm.mtu);
+    }
+    Some((
+        stream_queue::StreamAqm {
+            rate_bytes_per_sec: total_rate,
+            mtu: min_mtu,
+            target: max_target,
+            interval: max_interval,
+        },
+        None,
+    ))
+}
+
+fn active_session_stream_aqm(
+    path_specs: &[(SocketAddr, SocketAddr)],
+    standby_paths: &HashSet<(SocketAddr, SocketAddr)>,
+    path_registry: &RwLock<MpPathRegistry>,
+) -> Option<(stream_queue::StreamAqm, Option<Arc<GovernedCarrier>>)> {
+    let registry = path_registry.read().ok()?;
+    let active_carriers: Vec<Arc<GovernedCarrier>> = path_specs
+        .iter()
+        .filter(|spec| !standby_paths.contains(*spec))
+        .filter_map(|(local, _)| registry.carrier_for_local(*local))
+        .collect();
+    if !active_carriers.is_empty() {
+        return aggregate_stream_aqm(&active_carriers);
+    }
+    let fallback_carriers: Vec<Arc<GovernedCarrier>> = path_specs
+        .iter()
+        .filter_map(|(local, _)| registry.carrier_for_local(*local))
+        .collect();
+    aggregate_stream_aqm(&fallback_carriers).map(|(aqm, _)| (aqm, None))
 }
 
 #[derive(Default)]
@@ -2295,19 +2403,25 @@ async fn drive(cfg: DriverCfg) -> anyhow::Result<()> {
                             && let Some(conn) = endpoint.conn_get_mut(ci)
                         {
                             let mut telemetry = Vec::with_capacity(path_specs.len());
+                            let mut complete = true;
                             for &(local, remote) in &path_specs {
                                 let Ok(path) = conn.get_path(local, remote) else {
+                                    complete = false;
                                     continue;
                                 };
                                 let state = path.state();
                                 let Ok(stats) = conn.get_path_stats(local, remote) else {
+                                    complete = false;
                                     continue;
                                 };
                                 telemetry.push(path_telemetry_from_stats(
                                     local, remote, state, stats,
                                 ));
                             }
-                            Ok(telemetry)
+                            Ok(MpPathSnapshot {
+                                paths: telemetry,
+                                complete,
+                            })
                         } else {
                             Err("mpquic connection is not ready".to_string())
                         };
@@ -2425,7 +2539,12 @@ async fn drive(cfg: DriverCfg) -> anyhow::Result<()> {
                         let _ = result.send(update);
                     }
                     DriverCommand::TakePathEvents { result } => {
-                        let _ = result.send(pending_path_events.drain(..).collect());
+                        let drained: Vec<_> = pending_path_events.drain(..).collect();
+                        if let Err(unsent) = result.send(drained) {
+                            for ev in unsent.into_iter().rev() {
+                                pending_path_events.push_front(ev);
+                            }
+                        }
                     }
                     DriverCommand::SetDataPlane { policy, peer_caps } => {
                         if let Some(dp) = dp.as_mut() {
@@ -2595,11 +2714,10 @@ async fn drive(cfg: DriverCfg) -> anyhow::Result<()> {
                 && let Some(conn) = endpoint.conn_get_mut(ci)
             {
                 let now = Instant::now();
-                let egress = path_specs.first().and_then(|(local, _)| {
-                    path_registry.read().ok()?.carrier_for_local(*local)
-                });
-                if let Some(carrier) = &egress {
-                    dp.set_aqm(egress_cake::stream_aqm(carrier), now);
+                let active_aqm =
+                    active_session_stream_aqm(&path_specs, &standby_paths, &path_registry);
+                if let Some((aqm, _)) = &active_aqm {
+                    dp.set_aqm(*aqm, now);
                 }
                 dp.housekeeping(conn, now);
                 dp.route_outbound(conn, now).map_err(anyhow::Error::msg)?;
@@ -2610,16 +2728,19 @@ async fn drive(cfg: DriverCfg) -> anyhow::Result<()> {
                 if let Some(at) = dp.next_owd_wake() {
                     next_wake.set(Some(next_wake.get().map_or(at, |wake| wake.min(at))));
                 }
-                // The egress's card shows what its sessions' stream queues dropped.
+                // Attribute stream-queue drops only when active paths map to a
+                // single egress; multi-NIC drops stay session-level.
                 let drops = dp.stream_drops();
-                if let Some(carrier) = &egress {
-                    egress_cake::report_stream_drops(
-                        carrier,
-                        stream_queue::StreamDrops {
-                            aqm: drops.aqm - reported_stream_drops.aqm,
-                            overlimit: drops.overlimit - reported_stream_drops.overlimit,
-                        },
-                    );
+                if drops != reported_stream_drops {
+                    if let Some((_, Some(carrier))) = &active_aqm {
+                        egress_cake::report_stream_drops(
+                            carrier,
+                            stream_queue::StreamDrops {
+                                aqm: drops.aqm - reported_stream_drops.aqm,
+                                overlimit: drops.overlimit - reported_stream_drops.overlimit,
+                            },
+                        );
+                    }
                     reported_stream_drops = drops;
                 }
             }
@@ -2628,11 +2749,10 @@ async fn drive(cfg: DriverCfg) -> anyhow::Result<()> {
                 && let Some(conn) = endpoint.conn_get_mut(ci)
             {
                 let now = Instant::now();
-                let egress = path_specs.first().and_then(|(local, _)| {
-                    path_registry.read().ok()?.carrier_for_local(*local)
-                });
-                if let Some(carrier) = &egress {
-                    fair.set_aqm(&egress_cake::stream_aqm(carrier), now);
+                let active_aqm =
+                    active_session_stream_aqm(&path_specs, &standby_paths, &path_registry);
+                if let Some((aqm, _)) = &active_aqm {
+                    fair.set_aqm(aqm, now);
                 }
                 fair.pump(
                     &mut ConnStream { conn, stream_id },
@@ -2640,16 +2760,17 @@ async fn drive(cfg: DriverCfg) -> anyhow::Result<()> {
                     now,
                 )
                 .map_err(anyhow::Error::msg)?;
-                // The egress's card shows what its sessions' queues dropped.
                 let drops = fair.drops();
-                if let Some(carrier) = &egress {
-                    egress_cake::report_stream_drops(
-                        carrier,
-                        stream_queue::StreamDrops {
-                            aqm: drops.aqm - reported_stream_drops.aqm,
-                            overlimit: drops.overlimit - reported_stream_drops.overlimit,
-                        },
-                    );
+                if drops != reported_stream_drops {
+                    if let Some((_, Some(carrier))) = &active_aqm {
+                        egress_cake::report_stream_drops(
+                            carrier,
+                            stream_queue::StreamDrops {
+                                aqm: drops.aqm - reported_stream_drops.aqm,
+                                overlimit: drops.overlimit - reported_stream_drops.overlimit,
+                            },
+                        );
+                    }
                     reported_stream_drops = drops;
                 }
             }
@@ -4389,7 +4510,12 @@ mod tests {
             let Some(DriverCommand::SnapshotPaths { result }) = commands.recv().await else {
                 panic!("missing path telemetry command");
             };
-            result.send(Ok(driver_expected)).unwrap();
+            result
+                .send(Ok(MpPathSnapshot {
+                    paths: driver_expected,
+                    complete: true,
+                }))
+                .unwrap();
         });
 
         assert_eq!(session.path_telemetry().await.unwrap(), expected);
@@ -5942,6 +6068,17 @@ mod tests {
 
             let (c1, c1_addr, s1, s1_addr) = real_udp_path_pair().await;
             let (c2, c2_addr, s2, s2_addr) = real_udp_path_pair().await;
+            let policy = dp_policy(crate::proto::common::MpDataPlaneConfig {
+                enabled: true,
+                ..Default::default()
+            });
+            let dp_cfg = MpQuicSessionConfig {
+                sqm_enabled: true,
+                data_plane: true,
+                ..Default::default()
+            };
+            let server_policy = policy.clone();
+            let server_cfg = dp_cfg.clone();
             let server_task = tokio::spawn(async move {
                 session_from_datagram_paths_with_config(
                     true,
@@ -5949,9 +6086,9 @@ mod tests {
                     c1_addr,
                     format!("mpquic://{c1_addr}").parse().unwrap(),
                     "mpquic",
-                    MpQuicSessionConfig::default(),
+                    server_cfg,
                     EgressQualityManager::new(EgressQualityConfig::default()),
-                    None,
+                    Some(server_policy),
                 )
                 .await
             });
@@ -5961,9 +6098,9 @@ mod tests {
                 s1_addr,
                 format!("mpquic://{s1_addr}").parse().unwrap(),
                 "mpquic",
-                MpQuicSessionConfig::default(),
+                dp_cfg,
                 manager.clone(),
-                None,
+                Some(policy),
             )
             .await
             .unwrap();
@@ -6044,6 +6181,90 @@ mod tests {
             server_handle.shutdown();
             let _ = tokio::time::timeout(std::time::Duration::from_secs(3), drain_task).await;
         });
+    }
+
+    #[test]
+    fn aggregate_stream_aqm_dedups_by_egress_and_skips_standby_paths() {
+        struct DummyMtuCarrier {
+            addr: SocketAddr,
+            mtu: usize,
+        }
+        #[async_trait::async_trait]
+        impl super::datagram_carrier::DatagramCarrier for DummyMtuCarrier {
+            fn local_addr(&self) -> SocketAddr {
+                self.addr
+            }
+            fn try_send_to(&self, payload: &[u8], _remote: SocketAddr) -> std::io::Result<usize> {
+                Ok(payload.len())
+            }
+            async fn recv_from(&self, _buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+                std::future::pending().await
+            }
+            fn mtu(&self) -> usize {
+                self.mtu
+            }
+        }
+
+        let manager = EgressQualityManager::new(EgressQualityConfig::default());
+        let scope_a = EgressScope {
+            stable_id: EgressStableId::Fallback {
+                platform: std::env::consts::OS.to_string(),
+                opaque: "agg-nic-a".to_string(),
+            },
+            direction: EgressDirection::Egress,
+            generation: 0,
+        };
+        let scope_b = EgressScope {
+            stable_id: EgressStableId::Fallback {
+                platform: std::env::consts::OS.to_string(),
+                opaque: "agg-nic-b".to_string(),
+            },
+            direction: EgressDirection::Egress,
+            generation: 0,
+        };
+        manager
+            .handle_for(scope_a.clone())
+            .set_budget(Some(WireBitrate(100_000 * 8)))
+            .unwrap();
+        manager
+            .handle_for(scope_b.clone())
+            .set_budget(Some(WireBitrate(300_000 * 8)))
+            .unwrap();
+
+        let carrier_a1 = Arc::new(GovernedCarrier::new(
+            Arc::new(DummyMtuCarrier {
+                addr: "127.0.0.1:41001".parse().unwrap(),
+                mtu: 1400,
+            }),
+            manager.handle_for(scope_a.clone()),
+        ));
+        let carrier_a2 = Arc::new(GovernedCarrier::new(
+            Arc::new(DummyMtuCarrier {
+                addr: "127.0.0.1:41002".parse().unwrap(),
+                mtu: 1400,
+            }),
+            manager.handle_for(scope_a.clone()),
+        ));
+        let carrier_b = Arc::new(GovernedCarrier::new(
+            Arc::new(DummyMtuCarrier {
+                addr: "127.0.0.1:41003".parse().unwrap(),
+                mtu: 1280,
+            }),
+            manager.handle_for(scope_b.clone()),
+        ));
+
+        // Two paths on the SAME egress must deduplicate (rate NOT doubled) and keep drop attribution.
+        let (same_nic_aqm, same_nic_drop) =
+            aggregate_stream_aqm(&[carrier_a1.clone(), carrier_a2.clone()]).unwrap();
+        assert_eq!(same_nic_aqm.rate_bytes_per_sec, 100_000);
+        assert!(same_nic_drop.is_some());
+
+        // Two paths on DIFFERENT egresses sum rates, take min MTU, and omit single-NIC drop attribution.
+        let (multi_aqm, multi_drop) =
+            aggregate_stream_aqm(&[carrier_a1.clone(), carrier_b.clone()]).unwrap();
+        assert_eq!(multi_aqm.rate_bytes_per_sec, 400_000);
+        assert_eq!(multi_aqm.mtu, 1280);
+        assert!(multi_drop.is_none());
     }
     /// A datagram carrier whose traffic can be switched off in both
     /// directions, to black-hole one path of a session.

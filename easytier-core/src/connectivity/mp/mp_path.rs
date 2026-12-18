@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, hash_map::Entry},
+    collections::{HashMap, HashSet, hash_map::Entry},
     net::SocketAddr,
     sync::Arc,
     time::{Duration, Instant},
@@ -342,12 +342,15 @@ pub(crate) struct PathCandidate {
     latest_rtt_micros: u64,
     probe_timeouts_at: Option<Instant>,
     probe_timeouts: bool,
+    /// `MpSessionHandle::session_id()` that last validated or reported this path.
+    pub(crate) session_id: u64,
 }
 
 /// XQUIC's lines for its lowest path class (`xqc_path_get_perf_class`,
 /// `xqc_multipath.c`; defaults `rtt_us_thr_high` and `pto_cnt_thr`,
 /// `xqc_conn.c`): a smoothed RTT over 2 s, or two probe timeouts in a row.
-const FAILING_PATH_SRTT_MICROS: u64 = 2_000_000;
+pub(crate) const FAILING_PATH_SRTT_MICROS: u64 = 2_000_000;
+const STANDBY_SLOW_RECOVER_RTT_MICROS: u64 = FAILING_PATH_SRTT_MICROS / 2;
 const FAILING_PATH_PTO_COUNT: u64 = 2;
 
 /// How a path that is not carrying the session's data looks by its own
@@ -599,8 +602,19 @@ impl PathCandidate {
     /// dozen samples, a minute, to follow a path that turned slow (1/8 per
     /// sample, RFC 9002 Section 5.3); Tailscale ranks a path by the latency of
     /// its latest pong.
+    pub(crate) fn has_probe_timeouts(&self) -> bool {
+        self.probe_timeouts
+    }
+
     pub(crate) fn standby_health(&self) -> StandbyHealth {
-        if self.srtt_micros.max(self.latest_rtt_micros) > FAILING_PATH_SRTT_MICROS {
+        let slow = if self.latest_rtt_micros > 0 {
+            self.latest_rtt_micros > FAILING_PATH_SRTT_MICROS
+                || (self.srtt_micros > FAILING_PATH_SRTT_MICROS
+                    && self.latest_rtt_micros > STANDBY_SLOW_RECOVER_RTT_MICROS)
+        } else {
+            self.srtt_micros > FAILING_PATH_SRTT_MICROS
+        };
+        if slow {
             StandbyHealth::Slow
         } else if self.probe_timeouts {
             StandbyHealth::ProbeTimeouts
@@ -646,8 +660,62 @@ impl MpCandidateTable {
                 latest_rtt_micros: 0,
                 probe_timeouts_at: None,
                 probe_timeouts: false,
+                session_id: 0,
             }),
         }
+    }
+
+    pub(crate) fn set_session_id(&mut self, key: &PathKey, session_id: u64) {
+        if let Some(candidate) = self.entries.get_mut(key) {
+            candidate.session_id = session_id;
+        }
+    }
+
+    /// Demotes established candidates belonging to a different (replaced or
+    /// closed) session back to `Validating` so they cannot linger as ghosts
+    /// without spuriously sending `PATH_ABANDON` on the new session.
+    pub(crate) fn demote_stale_established_for_session(
+        &mut self,
+        current_session_id: u64,
+        keep_key: Option<&PathKey>,
+        now: Instant,
+    ) -> Vec<PathKey> {
+        let mut demoted = Vec::new();
+        for (key, candidate) in &mut self.entries {
+            if candidate.state.is_established()
+                && keep_key != Some(key)
+                && (current_session_id == 0 || candidate.session_id != current_session_id)
+            {
+                candidate.state = PathLifecycleState::Validating;
+                candidate.last_seen = now;
+                candidate.received = None;
+                candidate.acks = AckProgress::default();
+                candidate.session_id = 0;
+                demoted.push(*key);
+            }
+        }
+        demoted
+    }
+
+    /// Demotes established candidates absent from a complete TQUIC driver
+    /// snapshot back to `Validating` (not `Dead`, avoiding spurious abandon).
+    pub(crate) fn demote_missing_established(
+        &mut self,
+        seen_keys: &HashSet<PathKey>,
+        now: Instant,
+    ) -> Vec<PathKey> {
+        let mut demoted = Vec::new();
+        for (key, candidate) in &mut self.entries {
+            if candidate.state.is_established() && !seen_keys.contains(key) {
+                candidate.state = PathLifecycleState::Validating;
+                candidate.last_seen = now;
+                candidate.received = None;
+                candidate.acks = AckProgress::default();
+                candidate.session_id = 0;
+                demoted.push(*key);
+            }
+        }
+        demoted
     }
 
     /// Feeds TQUIC's smoothed RTT and probe timeouts in a row of a path (see

@@ -1,1 +1,1 @@
-test
+test ui-e2e blackbox:s50_slow_standby blackbox:s51_punch_other_carrier blackbox:s32_relay_beside_punch

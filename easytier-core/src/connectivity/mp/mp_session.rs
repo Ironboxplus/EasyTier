@@ -1713,6 +1713,7 @@ impl MpSessionManager {
                 let key = spec.key;
                 candidates.upsert(spec, Instant::now());
                 candidates.begin_validation(&key);
+                candidates.set_session_id(&key, handle.session_id());
                 // A path still validating is left to the control tick.
                 if let Some(validated) =
                     path_validation_decision(path.validation_state, CarrierKind::UdpDirect)
@@ -2359,7 +2360,26 @@ impl MpSessionManager {
                 candidate_slot.lock().await.record_validation(&old_key, false);
             }
         }
-        candidate_slot.lock().await.record_validation(&key, true);
+        let new_session_id = handle.session_id();
+        {
+            let mut candidates = candidate_slot.lock().await;
+            let demoted = candidates.demote_stale_established_for_session(
+                new_session_id,
+                Some(&key),
+                Instant::now(),
+            );
+            if !demoted.is_empty() {
+                tracing::info!(
+                    peer_id,
+                    session_id = new_session_id,
+                    demoted_count = demoted.len(),
+                    ?demoted,
+                    "demoted stale established MP candidates from previous session"
+                );
+            }
+            candidates.record_validation(&key, true);
+            candidates.set_session_id(&key, new_session_id);
+        }
         if let Some(policy) = data_plane {
             handle.set_data_plane(policy, self.peer_dataplane_caps(peer_id).await);
         }
@@ -2401,6 +2421,12 @@ impl MpSessionManager {
             *session = None;
             self.primary_keys.remove(&peer_id);
             self.session_fingerprints.remove(&peer_id);
+            if let Some(candidate_slot) = self.candidates.get(&peer_id).map(|e| e.clone()) {
+                candidate_slot
+                    .lock()
+                    .await
+                    .demote_stale_established_for_session(0, None, Instant::now());
+            }
             return (None, true);
         }
         (
@@ -2497,6 +2523,10 @@ impl MpSessionManager {
                     *session = None;
                     self.primary_keys.remove(&peer_id);
                     self.session_fingerprints.remove(&peer_id);
+                    candidate_slot
+                        .lock()
+                        .await
+                        .demote_stale_established_for_session(0, None, Instant::now());
                 }
             }
             candidate_slot.lock().await.record_validation(key, false);
@@ -2911,7 +2941,8 @@ impl MpSessionManager {
         let (handle, _) = self.ready_session(peer_id).await?;
         let path_events = handle.take_path_events().await?;
         self.apply_path_events(peer_id, path_events).await;
-        let telemetry = handle.path_telemetry().await?;
+        let snapshot = handle.path_telemetry_snapshot().await?;
+        let session_id = handle.session_id();
         let params = self.selection_params().await;
         let candidate_slot = self
             .candidates
@@ -2919,14 +2950,17 @@ impl MpSessionManager {
             .map(|entry| entry.clone())
             .ok_or_else(|| TunnelError::InternalError("mpquic candidates not found".into()))?;
         let mut candidates = candidate_slot.lock().await;
+        let mut seen_keys = HashSet::with_capacity(snapshot.paths.len());
 
-        for path in &telemetry {
+        for path in &snapshot.paths {
             let Some(key) = candidates
                 .key_for_addresses(path.local_addr, path.remote_addr)
                 .or_else(|| candidates.resolve_wildcard_remote(path.local_addr, path.remote_addr))
             else {
                 continue;
             };
+            seen_keys.insert(key);
+            candidates.set_session_id(&key, session_id);
             let carrier_kind = candidates
                 .get(&key)
                 .map(|c| c.spec.carrier_kind)
@@ -2958,7 +2992,20 @@ impl MpSessionManager {
             }
         }
 
-        Ok(telemetry)
+        if snapshot.complete {
+            let ghost_keys = candidates.demote_missing_established(&seen_keys, Instant::now());
+            if !ghost_keys.is_empty() {
+                tracing::warn!(
+                    peer_id,
+                    session_id,
+                    ghost_count = ghost_keys.len(),
+                    ?ghost_keys,
+                    "demoted established MP path candidates absent from a complete TQUIC snapshot"
+                );
+            }
+        }
+
+        Ok(snapshot.paths)
     }
 
     /// Refresh every live MP session and aggregate its path counters by actual
@@ -4144,14 +4191,25 @@ impl MpSessionManager {
         // for its own carrier: a second punch of the kind would most likely
         // land on the same NAT behaviour and add a path like it.
         for candidate in candidates.live_direct().filter(|candidate| {
-            candidate.spec.carrier_kind == carrier_kind
-                || path_class(
-                    candidate,
-                    &HashMap::new(),
-                    &params,
-                    incumbents.contains(&candidate.spec.key),
-                )
-                .0 == SelectionClass::Clean
+            if candidate.spec.carrier_kind == carrier_kind {
+                return true;
+            }
+            let is_incumbent = incumbents.contains(&candidate.spec.key);
+            if path_class(candidate, &HashMap::new(), &params, is_incumbent).0
+                != SelectionClass::Clean
+            {
+                return false;
+            }
+            if is_incumbent {
+                // An active incumbent's srtt includes its own queueing delay,
+                // so check propagation RTT (windowed min RTT) and PTOs instead:
+                // a genuinely slow or PTO-failing incumbent must not block
+                // punching another carrier over the same WAN.
+                return candidate.measurements.propagation_rtt_micros
+                    <= super::mp_path::FAILING_PATH_SRTT_MICROS
+                    && !candidate.has_probe_timeouts();
+            }
+            true
         }) {
             summary.live += 1;
             match candidate.measurements.observed_local_addr {
