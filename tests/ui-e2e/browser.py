@@ -151,9 +151,8 @@ def open_panel(page, title, probe):
 
 
 def device_url(instance=None):
-    host = base64.b64encode(args.api.encode()).decode()
     tail = f"/{instance}" if instance else ""
-    return f"{args.web}/#/h/{host}/deviceList/device/{args.machine_id}{tail}"
+    return f"{args.web}/#/h/deviceList/device/{args.machine_id}{tail}"
 
 
 def toast_and_undo(page, what, undo=True):

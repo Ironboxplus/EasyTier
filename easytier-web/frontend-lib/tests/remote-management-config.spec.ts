@@ -440,14 +440,22 @@ describe('RemoteManagement MP hot patch', () => {
       nextResponse = undefined
       await vi.advanceTimersByTimeAsync(1100)
       await settleFake()
-      expect((status.props('curNetworkInst') as any).running).toBe(true)
-      expect((status.props('curNetworkInst') as any).detail?.mp_runtime?.sample_time_ms).toBe(42)
+      const retainedStatus = wrapper.findComponent({ name: 'Status' })
+      expect(retainedStatus.exists()).toBe(true)
+      expect((retainedStatus.props('curNetworkInst') as any).running).toBe(true)
+      expect((retainedStatus.props('curNetworkInst') as any).detail?.mp_runtime?.sample_time_ms).toBe(42)
 
-      // Explicit running: false response updates state cleanly.
+      // Explicit running: false response updates state cleanly (unmounts Status when error_msg is set).
+      nextResponse = { running: false, error_msg: '' }
+      await vi.advanceTimersByTimeAsync(1100)
+      await settleFake()
+      expect((wrapper.findComponent({ name: 'Status' }).props('curNetworkInst') as any).running).toBe(false)
+
       nextResponse = { running: false, error_msg: 'stopped' }
       await vi.advanceTimersByTimeAsync(1100)
       await settleFake()
-      expect((status.props('curNetworkInst') as any).running).toBe(false)
+      expect(wrapper.findComponent({ name: 'Status' }).exists()).toBe(false)
+      expect(wrapper.text()).toContain('stopped')
     } finally {
       wrapper.unmount()
       vi.useRealTimers()
