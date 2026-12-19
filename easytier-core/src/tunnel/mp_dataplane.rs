@@ -491,7 +491,7 @@ pub(crate) fn inner_flow_hash(packet: &[u8]) -> u32 {
 }
 
 fn l4_ports(protocol: u8, l4: &[u8]) -> Option<(u16, u16)> {
-    use pnet::packet::{tcp::TcpPacket, udp::UdpPacket};
+    use pnet_packet::{tcp::TcpPacket, udp::UdpPacket};
     match protocol {
         IP_PROTO_TCP => TcpPacket::new(l4).map(|p| (p.get_source(), p.get_destination())),
         IP_PROTO_UDP => UdpPacket::new(l4).map(|p| (p.get_source(), p.get_destination())),
@@ -500,7 +500,7 @@ fn l4_ports(protocol: u8, l4: &[u8]) -> Option<(u16, u16)> {
 }
 
 pub(crate) fn parse_inner_ip(packet: &[u8]) -> Option<InnerIp> {
-    use pnet::packet::{Packet as _, ipv4::Ipv4Packet, ipv6::Ipv6Packet};
+    use pnet_packet::{Packet as _, ipv4::Ipv4Packet, ipv6::Ipv6Packet};
     match packet.first()? >> 4 {
         4 => {
             let ip = Ipv4Packet::new(packet)?;
@@ -1145,7 +1145,7 @@ pub fn inner_packet_limit(max_datagram: usize) -> usize {
 /// the local host should see for `inner`, as if sent by its destination.
 /// Built with pnet like ET's `gateway::icmp_proxy` replies.
 pub fn build_packet_too_big(inner: &[u8], mtu: u32) -> Option<Vec<u8>> {
-    use pnet::packet::{
+    use pnet_packet::{
         MutablePacket as _, Packet as _,
         icmp::{self, IcmpCode, IcmpTypes, MutableIcmpPacket},
         icmpv6::{self, Icmpv6Code, Icmpv6Types, MutableIcmpv6Packet},
@@ -1867,7 +1867,7 @@ mod tests {
 
     #[test]
     fn packet_too_big_ipv4_fields() {
-        use pnet::packet::{Packet as _, icmp, icmp::IcmpPacket, ipv4, ipv4::Ipv4Packet};
+        use pnet_packet::{Packet as _, icmp, icmp::IcmpPacket, ipv4, ipv4::Ipv4Packet};
         let inner = ipv4(17, [10, 0, 0, 1], [10, 1, 0, 1], 5000, 80);
         let ptb = build_packet_too_big(&inner, 1300).unwrap();
         let ip = Ipv4Packet::new(&ptb).unwrap();
@@ -1887,7 +1887,7 @@ mod tests {
 
     #[test]
     fn packet_too_big_ipv6_fields() {
-        use pnet::packet::{Packet as _, icmpv6, icmpv6::Icmpv6Packet, ipv6::Ipv6Packet};
+        use pnet_packet::{Packet as _, icmpv6, icmpv6::Icmpv6Packet, ipv6::Ipv6Packet};
         let inner = ipv6(17, 4000, 53);
         let ptb = build_packet_too_big(&inner, 1400).unwrap();
         let ip = Ipv6Packet::new(&ptb).unwrap();
