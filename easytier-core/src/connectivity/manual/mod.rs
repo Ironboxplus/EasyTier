@@ -1370,6 +1370,15 @@ mod tests {
         assert!(validate_manual_url(&"http://127.0.0.1:1".parse().unwrap()).is_ok());
     }
 
+    #[cfg(feature = "mpquic")]
+    #[test]
+    fn validate_manual_url_accepts_mpquic_when_enabled() {
+        assert!(
+            validate_manual_url(&"mpquic://127.0.0.1:11020".parse().unwrap()).is_ok(),
+            "standalone mpquic:// peer URL must pass manual URL validation"
+        );
+    }
+
     #[tokio::test]
     async fn manual_endpoint_resolution_preserves_the_discovery_chain() {
         let endpoint = resolve_manual_endpoint(

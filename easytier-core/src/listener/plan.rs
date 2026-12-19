@@ -472,4 +472,49 @@ mod tests {
 
         assert_eq!(listener_url_bind_device(&url), Some("eth+test".to_owned()));
     }
+
+    #[test]
+    fn mpquic_external_listener_is_planned_without_ipv6_shadow() {
+        struct MpquicExternalFactory;
+        impl ExternalListenerFactory<()> for MpquicExternalFactory {
+            fn supports_scheme(&self, scheme: &str) -> bool {
+                scheme == "mpquic"
+            }
+            fn create(
+                &self,
+                _request: crate::listener::ExternalListenerRequest,
+            ) -> Box<dyn crate::socket::SocketListener<Accepted = ()>> {
+                unreachable!()
+            }
+        }
+
+        let factory = MpquicExternalFactory;
+        let cfg = ListenerRuntimeConfig {
+            listeners: vec!["mpquic://0.0.0.0:11020".parse().unwrap()],
+            enable_ipv6: true,
+            socket_context: SocketContext::default(),
+        };
+        let prepared = prepare_listener_plan::<(), ()>(
+            uuid::Uuid::new_v4(),
+            Some(&cfg),
+            None,
+            Some(&factory),
+        )
+        .unwrap();
+
+        assert!(
+            prepared.failures.is_empty(),
+            "mpquic:// listener must be accepted by prepare_listener_plan: {:?}",
+            prepared.failures
+        );
+        assert_eq!(
+            prepared.external.len(),
+            1,
+            "mpquic:// must be planned as a single external listener with no IPv6 shadow"
+        );
+        assert_eq!(
+            prepared.external[0].0.url,
+            "mpquic://0.0.0.0:11020".parse().unwrap()
+        );
+    }
 }

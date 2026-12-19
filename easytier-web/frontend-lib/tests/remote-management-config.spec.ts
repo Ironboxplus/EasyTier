@@ -501,4 +501,73 @@ describe('RemoteManagement MP hot patch', () => {
       wrapper.unmount()
     }
   })
+
+  it('retains valid snapshot and shows stale indicator on transient backend error_msg snapshot', async () => {
+    vi.useFakeTimers()
+    const settleFake = async () => {
+      for (let i = 0; i < 3; i++) {
+        await vi.advanceTimersByTimeAsync(0)
+        await flushPromises()
+        await nextTick()
+      }
+    }
+    const api = runningApi(mpConfig())
+    let nextResponse: any = {
+      running: true,
+      error_msg: '',
+      my_node_info: { virtual_ipv4: { address: { addr: 0x0a000001 }, network_length: 24 } },
+      peers: [{ peer_id: 1 }],
+      mp_runtime: { peers: [], egress: [], sample_time_ms: 99 },
+    }
+    api.get_network_info = vi.fn(async () => nextResponse)
+    const wrapper = mountRunning(api)
+    try {
+      await settleFake()
+      expect(wrapper.findComponent({ name: 'Status' }).exists()).toBe(true)
+      expect(wrapper.find('[data-testid="stale-network-info-banner"]').exists()).toBe(false)
+
+      // Backend transient collection error returns { running: true, error_msg: '...', peers: [] }.
+      nextResponse = {
+        running: true,
+        error_msg: 'failed to collect network info: timeout',
+        peers: [],
+      }
+      await vi.advanceTimersByTimeAsync(1100)
+      await settleFake()
+
+      // Must keep Status mounted with the previous valid snapshot and display the stale banner.
+      const retained = wrapper.findComponent({ name: 'Status' })
+      expect(retained.exists()).toBe(true)
+      expect((retained.props('curNetworkInst') as any).detail?.mp_runtime?.sample_time_ms).toBe(99)
+      expect(wrapper.find('[data-testid="stale-network-info-banner"]').exists()).toBe(true)
+
+      // A healthy poll clears the stale banner.
+      nextResponse = {
+        running: true,
+        error_msg: '',
+        my_node_info: { virtual_ipv4: { address: { addr: 0x0a000001 }, network_length: 24 } },
+        peers: [{ peer_id: 1 }],
+        mp_runtime: { peers: [], egress: [], sample_time_ms: 120 },
+      }
+      await vi.advanceTimersByTimeAsync(1100)
+      await settleFake()
+      expect(wrapper.find('[data-testid="stale-network-info-banner"]').exists()).toBe(false)
+      expect((wrapper.findComponent({ name: 'Status' }).props('curNetworkInst') as any).detail?.mp_runtime?.sample_time_ms).toBe(120)
+
+      // Three consecutive backend error snapshots surface the error cleanly.
+      nextResponse = {
+        running: true,
+        error_msg: 'persistent backend error',
+        peers: [],
+      }
+      for (let i = 0; i < 3; i++) {
+        await vi.advanceTimersByTimeAsync(1100)
+        await settleFake()
+      }
+      expect(wrapper.text()).toContain('persistent backend error')
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
+  })
 })

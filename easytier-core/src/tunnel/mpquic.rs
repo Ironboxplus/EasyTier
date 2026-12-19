@@ -1488,6 +1488,95 @@ impl MpSessionHandle {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn recording_add_path_for_test() -> (Self, Arc<std::sync::atomic::AtomicUsize>) {
+        let (commands, mut receiver) = mpsc::unbounded_channel();
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count_bg = count.clone();
+        tokio::spawn(async move {
+            while let Some(command) = receiver.recv().await {
+                match command {
+                    DriverCommand::AddPath { result, .. } => {
+                        count_bg.fetch_add(1, Ordering::SeqCst);
+                        let _ = result.send(Ok(()));
+                    }
+                    DriverCommand::Shutdown => break,
+                    _ => {}
+                }
+            }
+        });
+        (
+            Self {
+                session_id: next_session_id(),
+                commands,
+            },
+            count,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gated_down_event_for_test(
+        events: Vec<MpPathEvent>,
+        paths: Vec<MpPathTelemetry>,
+    ) -> (Self, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let (commands, mut receiver) = mpsc::unbounded_channel();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let entered_bg = entered.clone();
+        let release_bg = release.clone();
+        tokio::spawn(async move {
+            let mut events = events;
+            while let Some(command) = receiver.recv().await {
+                match command {
+                    DriverCommand::TakePathEvents { result } => {
+                        entered_bg.notify_one();
+                        release_bg.notified().await;
+                        let _ = result.send(std::mem::take(&mut events));
+                    }
+                    DriverCommand::SnapshotPaths { result } => {
+                        let _ = result.send(Ok(MpPathSnapshot {
+                            paths: paths.clone(),
+                            complete: true,
+                        }));
+                    }
+                    DriverCommand::Shutdown => break,
+                    _ => {}
+                }
+            }
+        });
+        (
+            Self {
+                session_id: next_session_id(),
+                commands,
+            },
+            entered,
+            release,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn static_telemetry_for_test(paths: Vec<MpPathTelemetry>) -> Self {
+        let (commands, mut receiver) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(command) = receiver.recv().await {
+                match command {
+                    DriverCommand::SnapshotPaths { result } => {
+                        let _ = result.send(Ok(MpPathSnapshot {
+                            paths: paths.clone(),
+                            complete: true,
+                        }));
+                    }
+                    DriverCommand::Shutdown => break,
+                    _ => {}
+                }
+            }
+        });
+        Self {
+            session_id: next_session_id(),
+            commands,
+        }
+    }
+
     pub(crate) fn session_id(&self) -> u64 {
         self.session_id
     }

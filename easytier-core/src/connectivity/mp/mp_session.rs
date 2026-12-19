@@ -9632,4 +9632,179 @@ mod tests {
             "healthy incumbent with low propagation RTT under queueing load must still cover {wan_queued_ok}"
         );
     }
+
+    #[tokio::test]
+    async fn demoted_candidate_reoffered_to_new_session_calls_add_path_instead_of_fake_path_added() {
+        let manager = MpSessionManager::new(test_egress_quality_manager());
+        let (handle, add_count) = MpSessionHandle::recording_add_path_for_test();
+        let local: std::net::SocketAddr = "127.0.0.1:42401".parse().unwrap();
+        let remote: std::net::SocketAddr = "127.0.0.2:42402".parse().unwrap();
+        let (carrier, _) = channel_path_pair(local, remote);
+        let sp = path_spec(carrier, remote);
+        let key = sp.key;
+
+        // Candidate was demoted from an older session (state=Validating, session_id=0).
+        let mut table = MpCandidateTable::default();
+        table.upsert(sp.clone(), Instant::now());
+        assert_eq!(table.get(&key).unwrap().state, PathLifecycleState::Validating);
+        assert_eq!(table.get(&key).unwrap().session_id, 0);
+        manager.candidates.insert(31, Arc::new(Mutex::new(table)));
+        manager.sessions.insert(
+            31,
+            Arc::new(Mutex::new(Some(Session {
+                handle,
+                congestion_control: CongestionControlProfile::EngineDefault,
+                is_server: false,
+            }))),
+        );
+
+        let result = manager
+            .offer_path_spec(
+                31,
+                false,
+                sp,
+                format!("mpquic://{remote}").parse().unwrap(),
+                "mpquic",
+            )
+            .await
+            .unwrap();
+        assert!(matches!(result, OfferPathResult::PathAdded));
+        assert_eq!(
+            add_count.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a candidate demoted from an old session (session_id=0) must be mounted on the new session via add_path, not silently skipped as already_tracked"
+        );
+    }
+
+    #[tokio::test]
+    async fn reap_closed_sessions_rechecks_empty_since_and_does_not_drop_new_offer_candidates() {
+        let manager = Arc::new(MpSessionManager::new(test_egress_quality_manager()));
+        let slot: SessionSlot = Arc::new(Mutex::new(None));
+        let candidate_slot = Arc::new(Mutex::new(MpCandidateTable::default()));
+        manager.sessions.insert(32, slot.clone());
+        manager.candidates.insert(32, candidate_slot);
+        manager
+            .empty_since
+            .insert(32, Instant::now() - EMPTY_SESSION_GRACE - std::time::Duration::from_secs(1));
+
+        // Hold `slot` lock while reap Phase 1 collects peer 32, then simulate an offer
+        // clearing `empty_since` before Phase 2 acquires `slot`.
+        let guard = slot.lock().await;
+        let reap_mgr = manager.clone();
+        let reap_task = tokio::spawn(async move { reap_mgr.reap_closed_sessions().await });
+        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        manager.empty_since.remove(&32);
+        drop(guard);
+
+        let reaped = reap_task.await.unwrap();
+        assert_eq!(
+            reaped, 0,
+            "reap_closed_sessions must re-check empty_since under the slot lock so a concurrent offer is not reaped"
+        );
+        assert!(manager.sessions.contains_key(&32));
+        assert!(manager.candidates.contains_key(&32));
+    }
+
+    #[tokio::test]
+    async fn stale_refresh_path_telemetry_from_replaced_session_does_not_corrupt_new_session_candidates() {
+        let manager = Arc::new(MpSessionManager::new(test_egress_quality_manager()));
+        let local: std::net::SocketAddr = "127.0.0.1:42411".parse().unwrap();
+        let remote: std::net::SocketAddr = "127.0.0.2:42412".parse().unwrap();
+        let (carrier, _) = channel_path_pair(local, remote);
+        let sp = path_spec(carrier, remote);
+        let key = sp.key;
+
+        let (old_handle, entered, release) =
+            MpSessionHandle::gated_down_event_for_test(vec![MpPathEvent::Down(key)], Vec::new());
+        let (new_handle, _new_guard) = MpSessionHandle::unanswered_for_test();
+        let new_session_id = new_handle.session_id();
+
+        let mut table = MpCandidateTable::default();
+        table.upsert(sp, Instant::now());
+        table.set_state(&key, PathLifecycleState::AVAILABLE);
+        table.set_session_id(&key, old_handle.session_id());
+        let candidate_slot = Arc::new(Mutex::new(table));
+        let slot: SessionSlot = Arc::new(Mutex::new(Some(Session {
+            handle: old_handle,
+            congestion_control: CongestionControlProfile::EngineDefault,
+            is_server: false,
+        })));
+        manager.candidates.insert(33, candidate_slot.clone());
+        manager.sessions.insert(33, slot.clone());
+
+        let refresh_mgr = manager.clone();
+        let refresh_task = tokio::spawn(async move { refresh_mgr.refresh_path_telemetry(33).await });
+        entered.notified().await;
+
+        // Replace the session with `new_handle` while old refresh is in flight.
+        {
+            let mut session = slot.lock().await;
+            *session = Some(Session {
+                handle: new_handle,
+                congestion_control: CongestionControlProfile::EngineDefault,
+                is_server: false,
+            });
+            let mut candidates = candidate_slot.lock().await;
+            candidates.set_state(&key, PathLifecycleState::AVAILABLE);
+            candidates.set_session_id(&key, new_session_id);
+        }
+
+        // Release the stale old driver's Down(key) + empty snapshot reply.
+        release.notify_one();
+        let _ = refresh_task.await.unwrap();
+
+        assert!(
+            manager
+                .candidate_state(33, &key)
+                .await
+                .is_some_and(|s| s.is_established()),
+            "stale telemetry/events from a replaced session must be discarded and never mark or demote the new session's candidate"
+        );
+    }
+
+    #[tokio::test]
+    async fn runtime_snapshots_samples_standalone_session_even_when_managed_peer_stalls() {
+        let manager = MpSessionManager::new(test_egress_quality_manager());
+        let (stalled_handle, _stalled_guard) = MpSessionHandle::unanswered_for_test();
+        manager.sessions.insert(
+            41,
+            Arc::new(Mutex::new(Some(Session {
+                handle: stalled_handle,
+                congestion_control: CongestionControlProfile::EngineDefault,
+                is_server: false,
+            }))),
+        );
+        manager
+            .candidates
+            .insert(41, Arc::new(Mutex::new(MpCandidateTable::default())));
+
+        let local: std::net::SocketAddr = "127.0.0.1:42421".parse().unwrap();
+        let remote: std::net::SocketAddr = "127.0.0.2:42422".parse().unwrap();
+        let stats = tquic::PathStats {
+            srtt: 15_000,
+            ..Default::default()
+        };
+        let telemetry = crate::tunnel::mpquic::path_telemetry_from_stats(
+            local,
+            remote,
+            tquic::PathState::Validated,
+            &stats,
+        );
+        let standalone_handle = MpSessionHandle::static_telemetry_for_test(vec![telemetry]);
+        manager
+            .register_standalone_session(42, standalone_handle, "engine-default", false)
+            .await;
+
+        let snapshots = manager.runtime_snapshots().await;
+        let standalone = snapshots
+            .iter()
+            .find(|s| s.peer_id == 42)
+            .expect("standalone session snapshot must be present");
+        assert_eq!(
+            standalone.paths.len(),
+            1,
+            "stalled managed peer exhausting its 500ms budget must not blank out standalone session telemetry"
+        );
+    }
 }
