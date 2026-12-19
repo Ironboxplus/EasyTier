@@ -1226,6 +1226,20 @@ where
         dst_peer_id: PeerId,
         url: Url,
     ) -> anyhow::Result<(PeerId, PeerConnId)> {
+        #[cfg(feature = "mpquic")]
+        if url.scheme() == "mpquic" {
+            let tunnel = crate::foundation::time::timeout(
+                DIRECT_CONNECT_TIMEOUT,
+                crate::connectivity::manual::connect_mpquic_tunnel(
+                    Some(self.peer_manager.get_peer_context()),
+                    &url,
+                    IpVersion::Both,
+                    &self.options.udp_bind.context,
+                ),
+            )
+            .await??;
+            return self.admit(tunnel, dst_peer_id).await;
+        }
         let transport = DirectTransport::from_url(&url)?;
         let normalized = convert_idn_to_ascii(url.clone())?;
         let default_port = mapped_listener_port(&normalized)

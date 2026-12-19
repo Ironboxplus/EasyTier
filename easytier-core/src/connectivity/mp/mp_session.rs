@@ -1414,11 +1414,12 @@ impl MpSessionManager {
         );
     }
 
-    async fn apply_path_events(&self, peer_id: PeerId, events: Vec<MpPathEvent>) -> bool {
-        let Some(candidate_slot) = self.candidates.get(&peer_id).map(|entry| entry.clone()) else {
-            return false;
-        };
-        let mut candidates = candidate_slot.lock().await;
+    fn apply_path_events_locked(
+        &self,
+        peer_id: PeerId,
+        candidates: &mut MpCandidateTable,
+        events: Vec<MpPathEvent>,
+    ) -> bool {
         let mut changed = false;
         for event in events {
             let MpPathEvent::Down(key) = event;
@@ -1447,6 +1448,14 @@ impl MpSessionManager {
             }
         }
         changed
+    }
+
+    async fn apply_path_events(&self, peer_id: PeerId, events: Vec<MpPathEvent>) -> bool {
+        let Some(candidate_slot) = self.candidates.get(&peer_id).map(|entry| entry.clone()) else {
+            return false;
+        };
+        let mut candidates = candidate_slot.lock().await;
+        self.apply_path_events_locked(peer_id, &mut candidates, events)
     }
 
     pub(crate) fn new(egress_quality: Arc<EgressQualityManager>) -> Self {
@@ -2225,17 +2234,16 @@ impl MpSessionManager {
             .entry(peer_id)
             .or_insert_with(|| Arc::new(Mutex::new(MpCandidateTable::default())))
             .clone();
-        let already_tracked = {
+        {
             let mut candidates = candidate_slot.lock().await;
-            let already_tracked = candidates
+            let was_dead = candidates
                 .get(&key)
-                .is_some_and(|candidate| candidate.state != PathLifecycleState::Dead);
+                .is_some_and(|candidate| candidate.state == PathLifecycleState::Dead);
             candidates.upsert(spec.clone(), Instant::now());
-            if !already_tracked {
+            if was_dead {
                 candidates.begin_validation(&key);
             }
-            already_tracked
-        };
+        }
         let remote = spec.key.remote_addr;
         // Real identity of `path`'s physical egress -- MP_SQM_PLAN.md §4.4
         // (b): this is what lets the MP-managed path's `MpPathRegistry` entry
@@ -2258,8 +2266,26 @@ impl MpSessionManager {
             // Only the preferred direction replaces a live session of the other
             // one, and only by finishing its own handshake (below).
             if !preferred || self.direction_preferred(peer_id, current_is_server) {
-                if already_tracked {
-                    tracing::debug!(peer_id, ?key, "MP path offer for a tracked candidate; carrier not added");
+                let target_session_id = handle.session_id();
+                let already_tracked_on_session = {
+                    let mut candidates = candidate_slot.lock().await;
+                    let tracked = candidates.get(&key).is_some_and(|candidate| {
+                        candidate.state != PathLifecycleState::Dead
+                            && candidate.session_id == target_session_id
+                    });
+                    if !tracked {
+                        candidates.begin_validation(&key);
+                        candidates.set_session_id(&key, target_session_id);
+                    }
+                    tracked
+                };
+                if already_tracked_on_session {
+                    tracing::debug!(
+                        peer_id,
+                        ?key,
+                        session_id = target_session_id,
+                        "MP path offer for a tracked candidate on live session; carrier not added"
+                    );
                     return Ok(OfferPathResult::PathAdded);
                 }
                 return self
@@ -2275,10 +2301,12 @@ impl MpSessionManager {
                     )
                     .await;
             }
-        } else if cleared_closed && already_tracked {
+        } else if cleared_closed {
             // The candidate was tracked under a session that has since closed;
             // reset it into validation for the fresh session handshake below.
-            candidate_slot.lock().await.begin_validation(&key);
+            let mut candidates = candidate_slot.lock().await;
+            candidates.begin_validation(&key);
+            candidates.set_session_id(&key, 0);
         }
 
         // No usable session yet. The handshake below can take the whole
@@ -2345,10 +2373,25 @@ impl MpSessionManager {
                 "MP peer was removed while its session was being established".into(),
             ));
         }
+        // Guarantee the live session always has its matching candidate table
+        // registered so an orphan session without candidates is impossible.
+        let candidates_attached = self
+            .candidates
+            .get(&peer_id)
+            .is_some_and(|current| Arc::ptr_eq(current.value(), &candidate_slot));
+        if !candidates_attached {
+            self.candidates.insert(peer_id, candidate_slot.clone());
+        }
         if let Some(current) = session.as_ref().filter(|c| !c.handle.is_closed()) {
             if !preferred || self.direction_preferred(peer_id, current.is_server) {
                 // The session in the slot stays: this carrier joins it.
                 let winner = current.handle.clone();
+                let winner_id = winner.session_id();
+                {
+                    let mut candidates = candidate_slot.lock().await;
+                    candidates.begin_validation(&key);
+                    candidates.set_session_id(&key, winner_id);
+                }
                 drop(session);
                 handle.shutdown();
                 return self.add_path_to_session(peer_id, &slot, winner, &candidate_slot, &key, path, remote, nic_scope)
@@ -2529,7 +2572,11 @@ impl MpSessionManager {
                         .demote_stale_established_for_session(0, None, Instant::now());
                 }
             }
-            candidate_slot.lock().await.record_validation(key, false);
+            {
+                let mut candidates = candidate_slot.lock().await;
+                candidates.record_validation(key, false);
+                candidates.set_session_id(key, 0);
+            }
             return Err(error);
         }
         Ok(OfferPathResult::PathAdded)
@@ -2938,18 +2985,44 @@ impl MpSessionManager {
         &self,
         peer_id: PeerId,
     ) -> Result<Vec<MpPathTelemetry>, TunnelError> {
-        let (handle, _) = self.ready_session(peer_id).await?;
-        let path_events = handle.take_path_events().await?;
-        self.apply_path_events(peer_id, path_events).await;
-        let snapshot = handle.path_telemetry_snapshot().await?;
-        let session_id = handle.session_id();
+        let session_slot = self
+            .sessions
+            .get(&peer_id)
+            .map(|entry| entry.clone())
+            .ok_or_else(|| TunnelError::InternalError("mpquic session not found".into()))?;
+        let handle = {
+            let session = session_slot.lock().await;
+            session
+                .as_ref()
+                .map(|session| session.handle.clone())
+                .ok_or_else(|| TunnelError::InternalError("mpquic session is not ready".into()))?
+        };
+        let sampled_session_id = handle.session_id();
+        let snapshot = handle.path_telemetry_and_events().await?;
         let params = self.selection_params().await;
+
+        // Verify under the session slot lock (canonical order: slot -> candidate_slot)
+        // that `handle` is still the peer's live session before writing back any
+        // Down events, telemetry updates, or missing-path demotions.
+        let session_guard = session_slot.lock().await;
+        let still_same_session = session_guard
+            .as_ref()
+            .is_some_and(|current| current.handle.session_id() == sampled_session_id);
+        if !still_same_session {
+            tracing::debug!(
+                peer_id,
+                sampled_session_id,
+                "discarded stale MP telemetry/events snapshot from replaced or closed session"
+            );
+            return Ok(Vec::new());
+        }
         let candidate_slot = self
             .candidates
             .get(&peer_id)
             .map(|entry| entry.clone())
             .ok_or_else(|| TunnelError::InternalError("mpquic candidates not found".into()))?;
         let mut candidates = candidate_slot.lock().await;
+        self.apply_path_events_locked(peer_id, &mut candidates, snapshot.events);
         let mut seen_keys = HashSet::with_capacity(snapshot.paths.len());
 
         for path in &snapshot.paths {
@@ -2960,7 +3033,7 @@ impl MpSessionManager {
                 continue;
             };
             seen_keys.insert(key);
-            candidates.set_session_id(&key, session_id);
+            candidates.set_session_id(&key, sampled_session_id);
             let carrier_kind = candidates
                 .get(&key)
                 .map(|c| c.spec.carrier_kind)
@@ -2997,7 +3070,7 @@ impl MpSessionManager {
             if !ghost_keys.is_empty() {
                 tracing::warn!(
                     peer_id,
-                    session_id,
+                    session_id = sampled_session_id,
                     ghost_count = ghost_keys.len(),
                     ?ghost_keys,
                     "demoted established MP path candidates absent from a complete TQUIC snapshot"
@@ -3005,6 +3078,8 @@ impl MpSessionManager {
             }
         }
 
+        drop(candidates);
+        drop(session_guard);
         Ok(snapshot.paths)
     }
 
@@ -3359,30 +3434,44 @@ impl MpSessionManager {
                 (Some(expected), Some(current)) => {
                     current.handle.same_session(expected) && current.handle.is_closed()
                 }
-                (None, None) => !self
-                    .establishing
-                    .get(&peer_id)
-                    .is_some_and(|e| e.in_progress()),
+                (None, None) => {
+                    let empty_expired = self.empty_since.get(&peer_id).is_some_and(|since| {
+                        Instant::now().saturating_duration_since(*since) >= EMPTY_SESSION_GRACE
+                    });
+                    empty_expired
+                        && !self
+                            .establishing
+                            .get(&peer_id)
+                            .is_some_and(|e| e.in_progress())
+                }
                 _ => false,
             };
             if !still_reapable {
                 continue;
             }
+            let candidate_slot = self.candidates.get(&peer_id).map(|entry| entry.clone());
             *session = None;
             self.primary_keys.remove(&peer_id);
             self.session_fingerprints.remove(&peer_id);
             self.empty_since.remove(&peer_id);
-            self.sessions
-                .remove_if(&peer_id, |_, current| Arc::ptr_eq(current, &slot));
-            self.candidates.remove(&peer_id);
-            self.optimization_snapshots.remove(&peer_id);
-            self.manual_paths
-                .retain(|_, tracked| tracked.peer_id != peer_id);
-            reaped += 1;
-            tracing::info!(
-                peer_id,
-                "reaped closed MP session and removed its candidate table"
-            );
+            let removed_slot = self
+                .sessions
+                .remove_if(&peer_id, |_, current| Arc::ptr_eq(current, &slot))
+                .is_some();
+            if removed_slot {
+                if let Some(candidate_slot) = candidate_slot {
+                    self.candidates
+                        .remove_if(&peer_id, |_, current| Arc::ptr_eq(current, &candidate_slot));
+                }
+                self.optimization_snapshots.remove(&peer_id);
+                self.manual_paths
+                    .retain(|_, tracked| tracked.peer_id != peer_id);
+                reaped += 1;
+                tracing::info!(
+                    peer_id,
+                    "reaped closed MP session and removed its candidate table"
+                );
+            }
         }
         // MP_SQM_PLAN.md S1.4: standalone sessions are never touched by
         // `clear_disabled_runtime_state`, so a closed one is only ever
@@ -3759,10 +3848,12 @@ impl MpSessionManager {
             .iter()
             .map(|(peer_id, (handle, _))| (*peer_id, handle.clone()))
             .collect();
+        let standalone_deadline =
+            tokio::time::Instant::now() + RUNTIME_SNAPSHOT_DEADLINE;
         let sampled_standalone: HashMap<PeerId, Vec<MpPathTelemetry>> = futures::stream::iter(
             standalone_queries.into_iter().map(|(peer_id, handle)| async move {
                 let sampled =
-                    tokio::time::timeout_at(overall_deadline, handle.path_telemetry()).await;
+                    tokio::time::timeout_at(standalone_deadline, handle.path_telemetry()).await;
                 match sampled {
                     Ok(Ok(telemetry)) => (peer_id, telemetry),
                     Ok(Err(error)) => {

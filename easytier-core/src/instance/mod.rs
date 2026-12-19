@@ -643,12 +643,30 @@ where
         } = listener_plan;
         let mut external_factories =
             Vec::with_capacity(external.len() + host_listener_registrations.len());
-        if (!external.is_empty() || !host_listener_registrations.is_empty())
-            && external_listener_factory.is_none()
-        {
+        let needs_external_factory = !host_listener_registrations.is_empty()
+            || external
+                .iter()
+                .any(|(listener, _)| !(cfg!(feature = "mpquic") && listener.url.scheme() == "mpquic"));
+        if needs_external_factory && external_listener_factory.is_none() {
             anyhow::bail!("listener plan requires an external listener factory");
         }
         for (listener, socket_context) in external {
+            #[cfg(feature = "mpquic")]
+            if listener.url.scheme() == "mpquic" {
+                let peer_context = peer_manager.get_peer_context().clone();
+                let url = listener.url;
+                external_factories.push(ListenerFactory::new(
+                    move || {
+                        Box::new(CoreMpQuicSocketListener::<HostAcceptedTcpSocket<H>>::new(
+                            url.clone(),
+                            peer_context.clone(),
+                            socket_context.clone(),
+                        ))
+                    },
+                    listener.must_succeed,
+                ));
+                continue;
+            }
             let factory = external_listener_factory.clone().unwrap();
             let request = ExternalListenerRequest {
                 url: listener.url,
@@ -1026,6 +1044,166 @@ where
 
 #[cfg(any(test, feature = "test-utils"))]
 mod test_utils;
+
+#[cfg(feature = "mpquic")]
+struct CoreMpQuicSocketListener<TcpSocket> {
+    url: Url,
+    peer_context: Arc<crate::peers::context::CorePeerContext>,
+    socket_context: crate::socket::SocketContext,
+    inner: Option<crate::tunnel::mpquic::MpQuicTunnelListener>,
+    _marker: std::marker::PhantomData<fn() -> TcpSocket>,
+}
+
+#[cfg(feature = "mpquic")]
+impl<TcpSocket> CoreMpQuicSocketListener<TcpSocket> {
+    fn new(
+        url: Url,
+        peer_context: Arc<crate::peers::context::CorePeerContext>,
+        socket_context: crate::socket::SocketContext,
+    ) -> Self {
+        Self {
+            url,
+            peer_context,
+            socket_context,
+            inner: None,
+            _marker: std::marker::PhantomData,
+        }
+    }
+}
+
+#[cfg(feature = "mpquic")]
+impl<TcpSocket> std::fmt::Debug for CoreMpQuicSocketListener<TcpSocket> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CoreMpQuicSocketListener")
+            .field("url", &self.url)
+            .field("listening", &self.inner.is_some())
+            .finish()
+    }
+}
+
+#[cfg(feature = "mpquic")]
+#[async_trait::async_trait]
+impl<TcpSocket: Send + 'static> crate::socket::SocketListener
+    for CoreMpQuicSocketListener<TcpSocket>
+{
+    type Accepted = AcceptedTransport<TcpSocket>;
+
+    async fn listen(&mut self) -> anyhow::Result<()> {
+        let mp = self
+            .peer_context
+            .flags()
+            .mp
+            .clone()
+            .unwrap_or_else(crate::config::mp::gen_default_mp_config);
+        let egress_quality = self.peer_context.egress_quality_manager().clone();
+        let egress_inventory = self
+            .peer_context
+            .get_egress_inventory()
+            .map(|inv| (*inv).clone());
+        let _netns_guard = crate::egress::platform::MpNetNs::from_namespace(
+            self.socket_context.netns.as_ref(),
+        )
+        .guard();
+        let mut listener = crate::tunnel::mpquic::MpQuicTunnelListener::new_with_mp_config(
+            self.url.clone(),
+            &mp,
+            egress_quality,
+            egress_inventory,
+        )?;
+        listener.listen().await?;
+        self.url = listener.local_url();
+        self.inner = Some(listener);
+        Ok(())
+    }
+
+    async fn accept(&mut self) -> anyhow::Result<Self::Accepted> {
+        let inner = self
+            .inner
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("mpquic listener is not listening"))?;
+        let tunnel = inner.accept().await?;
+        Ok(AcceptedTransport::Tunnel {
+            tunnel,
+            local_url: inner.local_url(),
+        })
+    }
+
+    fn local_url(&self) -> Url {
+        self.inner
+            .as_ref()
+            .map_or_else(|| self.url.clone(), |l| l.local_url())
+    }
+}
+
+#[cfg(all(test, feature = "mpquic"))]
+mod mpquic_standalone_tests {
+    use super::*;
+    use crate::socket::{IpVersion, SocketContext, SocketListener};
+    use crate::tunnel::Tunnel as _;
+    use futures::{SinkExt as _, StreamExt as _};
+
+    #[tokio::test]
+    async fn standalone_mpquic_listener_and_connector_exchange_packets() {
+        let store = crate::config::runtime::CoreRuntimeConfigStore::new(
+            crate::config::runtime::CoreRuntimeConfig::default(),
+            Arc::new(crate::config::peers::PeerRuntimeSnapshot::default()),
+        );
+        let peer_ctx = Arc::new(crate::peers::context::CorePeerContext::new(
+            store,
+            Arc::new(()),
+            crate::peers::context::CorePeerContextAdapters {
+                stun_info_source: None,
+                events: Arc::new(()),
+                credential_storage: None,
+            },
+        ));
+        let mut listener = CoreMpQuicSocketListener::<()>::new(
+            "mpquic://127.0.0.1:0".parse().unwrap(),
+            peer_ctx.clone(),
+            SocketContext::default(),
+        );
+        listener.listen().await.unwrap();
+        let listen_url = listener.local_url();
+        assert_eq!(listen_url.scheme(), "mpquic");
+        assert!(listen_url.port().unwrap_or(0) > 0);
+
+        let accept_task = tokio::spawn(async move { listener.accept().await });
+        let client = crate::connectivity::manual::connect_mpquic_tunnel(
+            Some(peer_ctx.as_ref()),
+            &listen_url,
+            IpVersion::V4,
+            &SocketContext::default(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            client.mp_session_handle().is_some(),
+            "standalone mpquic client tunnel must expose its MpSessionHandle"
+        );
+        let (_c_rx, mut c_tx) = client.split();
+        c_tx.send(crate::packet::ZCPacket::new_with_payload(b"mpquic-standalone"))
+            .await
+            .unwrap();
+        c_tx.flush().await.unwrap();
+
+        let AcceptedTransport::Tunnel { tunnel: server, .. } =
+            accept_task.await.unwrap().unwrap()
+        else {
+            panic!("CoreMpQuicSocketListener must return AcceptedTransport::Tunnel");
+        };
+        assert!(
+            server.mp_session_handle().is_some(),
+            "standalone mpquic server tunnel must expose its MpSessionHandle"
+        );
+        let (mut s_rx, _s_tx) = server.split();
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(5), s_rx.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(msg.payload(), b"mpquic-standalone");
+    }
+}
 
 #[cfg(test)]
 mod tests;

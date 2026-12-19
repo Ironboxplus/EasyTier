@@ -2074,6 +2074,8 @@ impl PeerConnectionAdmission {
             ));
         }
         if is_local_network {
+            #[cfg(feature = "mpquic")]
+            let standalone_mp = (peer.mp_session_handle(), peer.mp_congestion_control());
             let local_secure_mode = self
                 .context
                 .secure_mode()
@@ -2088,6 +2090,17 @@ impl PeerConnectionAdmission {
             )
             .await?;
             self.recent_traffic.clear(peer_id);
+            #[cfg(feature = "mpquic")]
+            if let Some(handle) = standalone_mp.0 {
+                self.mp_session_manager
+                    .register_standalone_session(
+                        peer_id,
+                        handle,
+                        standalone_mp.1.unwrap_or("engine-default"),
+                        false,
+                    )
+                    .await;
+            }
         } else {
             self.foreign_network_client.add_new_peer_conn(peer).await?;
         }
@@ -2182,6 +2195,8 @@ impl PeerConnectionAdmission {
         }
 
         let add_peer_ret = if is_local_network {
+            #[cfg(feature = "mpquic")]
+            let standalone_mp = (conn.mp_session_handle(), conn.mp_congestion_control());
             let local_secure_mode = self
                 .context
                 .secure_mode()
@@ -2198,6 +2213,17 @@ impl PeerConnectionAdmission {
             {
                 Ok(peer_id) => {
                     self.recent_traffic.clear(peer_id);
+                    #[cfg(feature = "mpquic")]
+                    if let Some(handle) = standalone_mp.0 {
+                        self.mp_session_manager
+                            .register_standalone_session(
+                                peer_id,
+                                handle,
+                                standalone_mp.1.unwrap_or("engine-default"),
+                                true,
+                            )
+                            .await;
+                    }
                     Ok(())
                 }
                 Err(err) => Err(err),

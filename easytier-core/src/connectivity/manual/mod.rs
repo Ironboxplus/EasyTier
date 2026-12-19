@@ -51,11 +51,46 @@ fn is_manual_endpoint_scheme(scheme: &str) -> bool {
 
 /// Checks supported connector and discovery schemes without resolving the URL.
 pub fn validate_manual_url(url: &Url) -> anyhow::Result<()> {
-    if ManualTransport::from_url(url).is_ok() || is_manual_endpoint_scheme(url.scheme()) {
+    if ManualTransport::from_url(url).is_ok()
+        || is_manual_endpoint_scheme(url.scheme())
+        || (cfg!(feature = "mpquic") && url.scheme() == "mpquic")
+    {
         Ok(())
     } else {
         anyhow::bail!("unsupported core manual connector URL: {url}")
     }
+}
+
+#[cfg(feature = "mpquic")]
+pub(crate) async fn connect_mpquic_tunnel(
+    peer_context: Option<&crate::peers::context::CorePeerContext>,
+    url: &Url,
+    ip_version: IpVersion,
+    socket_context: &SocketContext,
+) -> anyhow::Result<Box<dyn Tunnel>> {
+    let mp = peer_context
+        .and_then(|ctx| ctx.flags().mp.clone())
+        .unwrap_or_else(crate::config::mp::gen_default_mp_config);
+    let egress_quality = peer_context
+        .map(|ctx| ctx.egress_quality_manager().clone())
+        .unwrap_or_else(|| {
+            crate::egress::egress_quality::EgressQualityManager::new(
+                crate::egress::egress_quality::EgressQualityConfig::default(),
+            )
+        });
+    let egress_inventory = peer_context
+        .and_then(|ctx| ctx.get_egress_inventory())
+        .map(|inv| (*inv).clone());
+    let _netns_guard =
+        crate::egress::platform::MpNetNs::from_namespace(socket_context.netns.as_ref()).guard();
+    let mut connector = crate::tunnel::mpquic::MpQuicTunnelConnector::new_with_mp_config(
+        url.clone(),
+        &mp,
+        egress_quality,
+        egress_inventory,
+    )?;
+    connector.set_ip_version(ip_version);
+    Ok(connector.connect().await?)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,6 +228,22 @@ where
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("ring registry is not configured"))?;
             let tunnel = connect_ring_tunnel(registry, &endpoint.url)?;
+            return Ok(apply_resolved_endpoint_info(
+                tunnel,
+                requested_url,
+                endpoint.tunnel_prefixes,
+            ));
+        }
+
+        #[cfg(feature = "mpquic")]
+        if endpoint.url.scheme() == "mpquic" {
+            let tunnel = connect_mpquic_tunnel(
+                None,
+                &endpoint.url,
+                ip_version,
+                &self.options.udp_bind.context,
+            )
+            .await?;
             return Ok(apply_resolved_endpoint_info(
                 tunnel,
                 requested_url,
@@ -845,7 +896,9 @@ where
     )
     .await?;
     let uses_external_tunnel = data.host.supports_external_tunnel(endpoint.url.scheme());
+    let is_mpquic = cfg!(feature = "mpquic") && endpoint.url.scheme() == "mpquic";
     if endpoint.url.scheme() != "ring"
+        && !is_mpquic
         && !uses_external_tunnel
         && !data.protocol.supports_scheme(endpoint.url.scheme())
     {
@@ -854,7 +907,7 @@ where
             endpoint.url.scheme()
         );
     }
-    let transport = (endpoint.url.scheme() != "ring" && !uses_external_tunnel)
+    let transport = (endpoint.url.scheme() != "ring" && !is_mpquic && !uses_external_tunnel)
         .then(|| ManualTransport::from_url(&endpoint.url))
         .transpose()?;
     let resolved = match transport {
@@ -900,6 +953,20 @@ where
     let tunnel = with_timeout_budget("connect", started_at, connect_timeout, async {
         if endpoint.url.scheme() == "ring" {
             return connect_ring_tunnel(&data.ring_registry, &endpoint.url);
+        }
+        #[cfg(feature = "mpquic")]
+        if is_mpquic {
+            let peer_manager = data.peer_manager.upgrade();
+            let peer_ctx = peer_manager
+                .as_ref()
+                .map(|pm| pm.get_peer_context().as_ref());
+            return connect_mpquic_tunnel(
+                peer_ctx,
+                &endpoint.url,
+                ip_version,
+                &data.options.udp_bind.context,
+            )
+            .await;
         }
         if uses_external_tunnel {
             return data

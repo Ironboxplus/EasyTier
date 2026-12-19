@@ -857,6 +857,7 @@ web:
     network_status: Network Status
     loading_network_status: Loading Network Status
     network_info_unavailable: Network status is unavailable
+    network_info_stale: Showing last known status — refresh failed
     network_configuration: Network Configuration
     loading_network_configuration: Loading Network Configuration
     no_network_selected: No Network Selected

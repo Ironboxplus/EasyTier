@@ -40,6 +40,38 @@ const toast = useToast();
 const configFile = ref();
 
 const curNetworkInfo = ref<NetworkTypes.NetworkInstance | null>(null);
+const MAX_CONSECUTIVE_REFRESH_FAILURES = 3;
+const isInfoStale = ref(false);
+const staleErrorMsg = ref('');
+const consecutiveRefreshFailures = ref(0);
+const lastRefreshAt = ref<number | undefined>(undefined);
+
+const resetStaleState = () => {
+    isInfoStale.value = false;
+    staleErrorMsg.value = '';
+    consecutiveRefreshFailures.value = 0;
+};
+
+const hasValidSnapshotFor = (selected: string): boolean => {
+    return (
+        curNetworkInfo.value?.instance_id === selected &&
+        Boolean(curNetworkInfo.value?.detail) &&
+        (curNetworkInfo.value?.error_msg ?? '') === ''
+    );
+};
+
+const isBackendErrorSnapshot = (
+    info: Awaited<ReturnType<Api.RemoteClient['get_network_info']>> | undefined
+): boolean => {
+    if (!info) return false;
+    const errMsg = (info.error_msg ?? '').trim();
+    if (!errMsg) return false;
+    if (info.running === false) return false;
+    const peers = (info as any).peers;
+    const hasPeers = Array.isArray(peers) && peers.length > 0;
+    const hasNodeInfo = Boolean((info as any).my_node_info);
+    return !hasNodeInfo && !hasPeers;
+};
 
 const showConfigEditDialog = ref(false);
 const isEditingNetwork = ref(false); // Flag to indicate if we're in network editing mode
@@ -531,14 +563,20 @@ const loadCurrentNetworkInfo = async () => {
     const selected = selectedInstanceId.value?.uuid;
     if (!selected) {
         curNetworkInfo.value = null;
+        resetStaleState();
+        lastRefreshAt.value = undefined;
         return;
     }
     if (!needShowNetworkStatus.value) {
         curNetworkInfo.value = null;
+        resetStaleState();
+        lastRefreshAt.value = undefined;
         return;
     }
     if (curNetworkInfo.value?.instance_id !== selected) {
         curNetworkInfo.value = null;
+        resetStaleState();
+        lastRefreshAt.value = undefined;
     }
 
     if (runningConfigInstId.value !== selected) {
@@ -549,6 +587,27 @@ const loadCurrentNetworkInfo = async () => {
         }
     }
 
+    const handleTransientFailure = (
+        errMsg: string,
+        fallbackDetail?: Awaited<ReturnType<Api.RemoteClient['get_network_info']>>
+    ) => {
+        consecutiveRefreshFailures.value += 1;
+        isInfoStale.value = true;
+        staleErrorMsg.value = errMsg;
+        if (
+            hasValidSnapshotFor(selected) &&
+            consecutiveRefreshFailures.value < MAX_CONSECUTIVE_REFRESH_FAILURES
+        ) {
+            return;
+        }
+        curNetworkInfo.value = {
+            instance_id: selected,
+            running: fallbackDetail?.running ?? false,
+            error_msg: errMsg,
+            detail: fallbackDetail,
+        } as NetworkTypes.NetworkInstance;
+    };
+
     let network_info: Awaited<ReturnType<Api.RemoteClient['get_network_info']>>;
     try {
         network_info = await props.api.get_network_info(selected);
@@ -557,14 +616,7 @@ const loadCurrentNetworkInfo = async () => {
         if (seq !== networkInfoReqSeq || selectedInstanceId.value?.uuid !== selected) {
             return;
         }
-        if (curNetworkInfo.value?.instance_id === selected && curNetworkInfo.value?.detail) {
-            return;
-        }
-        curNetworkInfo.value = {
-            instance_id: selected,
-            running: false,
-            error_msg: t('web.device_management.network_info_unavailable'),
-        } as NetworkTypes.NetworkInstance;
+        handleTransientFailure(t('web.device_management.network_info_unavailable'));
         return;
     }
     if (seq !== networkInfoReqSeq || selectedInstanceId.value?.uuid !== selected) {
@@ -572,20 +624,20 @@ const loadCurrentNetworkInfo = async () => {
     }
 
     if (!network_info) {
-        // Retain the previous valid running snapshot on transient empty/unavailable
-        // polls so the peer table never flashes empty; only explicit running: false
-        // or switching instances clears it.
-        if (curNetworkInfo.value?.instance_id === selected && curNetworkInfo.value?.detail) {
-            return;
-        }
-        curNetworkInfo.value = {
-            instance_id: selected,
-            running: false,
-            error_msg: t('web.device_management.network_info_unavailable'),
-        } as NetworkTypes.NetworkInstance;
+        handleTransientFailure(t('web.device_management.network_info_unavailable'));
         return;
     }
 
+    if (isBackendErrorSnapshot(network_info)) {
+        handleTransientFailure(
+            network_info.error_msg || t('web.device_management.network_info_unavailable'),
+            network_info
+        );
+        return;
+    }
+
+    resetStaleState();
+    lastRefreshAt.value = Date.now();
     curNetworkInfo.value = {
         instance_id: selected,
         running: network_info?.running ?? false,
@@ -858,6 +910,12 @@ onUnmounted(() => {
                     <i class="pi pi-chart-line text-primary text-xl"></i>
                     <h2 class="text-xl font-medium">{{ t('web.device_management.network_status') }}</h2>
                 </div>
+
+                <Message
+                    v-if="isInfoStale && curNetworkInfo && (curNetworkInfo.error_msg ?? '') === ''"
+                    severity="warn" class="mb-3" data-testid="stale-network-info-banner">
+                    {{ t('web.device_management.network_info_stale') }}<span v-if="staleErrorMsg">: {{ staleErrorMsg }}</span>
+                </Message>
 
                 <Status v-if="curNetworkInfo && (curNetworkInfo.error_msg ?? '') === ''" v-bind:cur-network-inst="curNetworkInfo"
                     :api="api" :readonly="!currentNetworkControl.editable.value"

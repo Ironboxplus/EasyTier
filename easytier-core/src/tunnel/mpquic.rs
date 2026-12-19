@@ -1178,6 +1178,9 @@ enum DriverCommand {
     SnapshotPaths {
         result: oneshot::Sender<Result<MpPathSnapshot, String>>,
     },
+    SnapshotPathsAndEvents {
+        result: oneshot::Sender<Result<MpPathSnapshotWithEvents, String>>,
+    },
     SetPathTargets {
         targets: Vec<MpPathTarget>,
         result: oneshot::Sender<Result<(), String>>,
@@ -1433,6 +1436,13 @@ pub(crate) struct MpPathSnapshot {
     pub(crate) complete: bool,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct MpPathSnapshotWithEvents {
+    pub(crate) paths: Vec<MpPathTelemetry>,
+    pub(crate) events: Vec<MpPathEvent>,
+    pub(crate) complete: bool,
+}
+
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
 fn next_session_id() -> u64 {
@@ -1539,6 +1549,15 @@ impl MpSessionHandle {
                             complete: true,
                         }));
                     }
+                    DriverCommand::SnapshotPathsAndEvents { result } => {
+                        entered_bg.notify_one();
+                        release_bg.notified().await;
+                        let _ = result.send(Ok(MpPathSnapshotWithEvents {
+                            paths: paths.clone(),
+                            events: std::mem::take(&mut events),
+                            complete: true,
+                        }));
+                    }
                     DriverCommand::Shutdown => break,
                     _ => {}
                 }
@@ -1641,6 +1660,21 @@ impl MpSessionHandle {
             .await
             .map_err(|_| {
                 TunnelError::InternalError("mpquic driver dropped telemetry result".into())
+            })?
+            .map_err(TunnelError::InternalError)
+    }
+
+    pub(crate) async fn path_telemetry_and_events(
+        &self,
+    ) -> Result<MpPathSnapshotWithEvents, TunnelError> {
+        let (result, result_rx) = oneshot::channel();
+        self.commands
+            .send(DriverCommand::SnapshotPathsAndEvents { result })
+            .map_err(|_| TunnelError::InternalError("mpquic driver is closed".into()))?;
+        result_rx
+            .await
+            .map_err(|_| {
+                TunnelError::InternalError("mpquic driver dropped telemetry/events result".into())
             })?
             .map_err(TunnelError::InternalError)
     }
@@ -1799,6 +1833,7 @@ fn aggregate_stream_aqm(
 }
 
 fn active_session_stream_aqm(
+    conn: &tquic::Connection,
     path_specs: &[(SocketAddr, SocketAddr)],
     standby_paths: &[(SocketAddr, SocketAddr)],
     path_registry: &RwLock<MpPathRegistry>,
@@ -1806,7 +1841,12 @@ fn active_session_stream_aqm(
     let registry = path_registry.read().ok()?;
     let active_carriers: Vec<Arc<GovernedCarrier>> = path_specs
         .iter()
-        .filter(|spec| !standby_paths.contains(*spec))
+        .filter(|spec| {
+            !standby_paths.contains(*spec)
+                && conn
+                    .get_path(spec.0, spec.1)
+                    .is_ok_and(|path| path.state() == tquic::PathState::Validated)
+        })
         .filter_map(|(local, _)| registry.carrier_for_local(*local))
         .collect();
     if !active_carriers.is_empty() {
@@ -1814,9 +1854,20 @@ fn active_session_stream_aqm(
     }
     let fallback_carriers: Vec<Arc<GovernedCarrier>> = path_specs
         .iter()
+        .filter(|spec| {
+            conn.get_path(spec.0, spec.1)
+                .is_ok_and(|path| path.state() == tquic::PathState::Validated)
+        })
         .filter_map(|(local, _)| registry.carrier_for_local(*local))
         .collect();
-    aggregate_stream_aqm(&fallback_carriers).map(|(aqm, _)| (aqm, None))
+    if !fallback_carriers.is_empty() {
+        return aggregate_stream_aqm(&fallback_carriers).map(|(aqm, _)| (aqm, None));
+    }
+    let any_carriers: Vec<Arc<GovernedCarrier>> = path_specs
+        .iter()
+        .filter_map(|(local, _)| registry.carrier_for_local(*local))
+        .collect();
+    aggregate_stream_aqm(&any_carriers).map(|(aqm, _)| (aqm, None))
 }
 
 #[derive(Default)]
@@ -2119,6 +2170,8 @@ async fn drive(cfg: DriverCfg) -> anyhow::Result<()> {
     // `Rc<Cell<_>>`, not `Arc`/atomics: this whole driver is single-threaded
     // by construction (TQUIC's `Endpoint` itself holds `Rc`s and is `!Send`).
     let next_wake: Rc<std::cell::Cell<Option<Instant>>> = Rc::new(std::cell::Cell::new(None));
+    let mut cached_keepalive_due: Option<Instant> = None;
+    let mut keepalive_dirty = true;
     // OWD_AUTORATE_PLAN.md 1.1: the data plane's one-way delay probes; the
     // sender marks the packets that carry them.
     let owd_probes = Arc::new(owd::OwdProbes::new());
@@ -2322,6 +2375,7 @@ async fn drive(cfg: DriverCfg) -> anyhow::Result<()> {
                 if received == 0 {
                     break;
                 }
+                keepalive_dirty = true;
                 for ReceivedDatagram { payload: mut buf, info } in incoming_batch.drain(..) {
                     let from = info.src;
                     let local_dst = info.dst;
@@ -2404,6 +2458,7 @@ async fn drive(cfg: DriverCfg) -> anyhow::Result<()> {
                 });
                 recv_tasks.remove(&carrier_id);
                 pending_path_events.extend(removed.into_iter().map(MpPathEvent::Down));
+                keepalive_dirty = true;
             }
 
             Some(command) = commands.recv() => {
@@ -2486,6 +2541,7 @@ async fn drive(cfg: DriverCfg) -> anyhow::Result<()> {
                             unregister_path(key, &path_registry, &mut path_by_local, &mut recv_tasks)?;
                         }
                         let _ = result.send(add_result);
+                        keepalive_dirty = true;
                     }
                     DriverCommand::SnapshotPaths { result } => {
                         let snapshot = if let Some(ci) = conn_index
@@ -2516,6 +2572,41 @@ async fn drive(cfg: DriverCfg) -> anyhow::Result<()> {
                         };
                         let _ = result.send(snapshot);
                     }
+                    DriverCommand::SnapshotPathsAndEvents { result } => {
+                        let snapshot = if let Some(ci) = conn_index
+                            && let Some(conn) = endpoint.conn_get_mut(ci)
+                        {
+                            let mut telemetry = Vec::with_capacity(path_specs.len());
+                            let mut complete = true;
+                            for &(local, remote) in &path_specs {
+                                let Ok(path) = conn.get_path(local, remote) else {
+                                    complete = false;
+                                    continue;
+                                };
+                                let state = path.state();
+                                let Ok(stats) = conn.get_path_stats(local, remote) else {
+                                    complete = false;
+                                    continue;
+                                };
+                                telemetry.push(path_telemetry_from_stats(
+                                    local, remote, state, stats,
+                                ));
+                            }
+                            let events: Vec<_> = pending_path_events.drain(..).collect();
+                            Ok(MpPathSnapshotWithEvents {
+                                paths: telemetry,
+                                events,
+                                complete,
+                            })
+                        } else {
+                            Err("mpquic connection is not ready".to_string())
+                        };
+                        if let Err(Ok(unsent)) = result.send(snapshot) {
+                            for ev in unsent.events.into_iter().rev() {
+                                pending_path_events.push_front(ev);
+                            }
+                        }
+                    }
                     DriverCommand::SetPathTargets { targets, result } => {
                         let update = if let Some(ci) = conn_index
                             && let Some(conn) = endpoint.conn_get_mut(ci)
@@ -2542,6 +2633,7 @@ async fn drive(cfg: DriverCfg) -> anyhow::Result<()> {
                                 .filter(|target| target.standby)
                                 .map(|target| (target.local_addr, target.remote_addr))
                                 .collect();
+                            keepalive_dirty = true;
                             targets
                                 .iter()
                                 .try_for_each(|target| {
@@ -2574,6 +2666,7 @@ async fn drive(cfg: DriverCfg) -> anyhow::Result<()> {
                         remote_addr,
                         result,
                     } => {
+                        keepalive_dirty = true;
                         let key = path_registry
                             .read()
                             .map_err(|_| anyhow::anyhow!("MP path registry poisoned"))?
@@ -2803,8 +2896,12 @@ async fn drive(cfg: DriverCfg) -> anyhow::Result<()> {
                 && let Some(conn) = endpoint.conn_get_mut(ci)
             {
                 let now = Instant::now();
-                let active_aqm =
-                    active_session_stream_aqm(&path_specs, &standby_paths, &path_registry);
+                let active_aqm = active_session_stream_aqm(
+                    conn,
+                    &path_specs,
+                    &standby_paths,
+                    &path_registry,
+                );
                 if let Some((aqm, _)) = &active_aqm {
                     dp.set_aqm(*aqm, now);
                 }
@@ -2838,8 +2935,12 @@ async fn drive(cfg: DriverCfg) -> anyhow::Result<()> {
                 && let Some(conn) = endpoint.conn_get_mut(ci)
             {
                 let now = Instant::now();
-                let active_aqm =
-                    active_session_stream_aqm(&path_specs, &standby_paths, &path_registry);
+                let active_aqm = active_session_stream_aqm(
+                    conn,
+                    &path_specs,
+                    &standby_paths,
+                    &path_registry,
+                );
                 if let Some((aqm, _)) = &active_aqm {
                     fair.set_aqm(aqm, now);
                 }
@@ -2878,17 +2979,21 @@ async fn drive(cfg: DriverCfg) -> anyhow::Result<()> {
             && let Some(conn) = endpoint.conn_get_mut(ci)
         {
             let now = Instant::now();
-            let health = keepalive_idle_paths(conn, &path_specs, &mut keepalive_last_ping, now);
-            heartbeat_standby_paths(conn, &standby_paths, &mut heartbeat_last_ping, now);
-            if let Some(at) = next_keepalive_due(
-                &health,
-                PATH_KEEPALIVE_INTERVAL,
-                &keepalive_last_ping,
-                &standby_paths,
-                STANDBY_HEARTBEAT_INTERVAL,
-                &heartbeat_last_ping,
-                now,
-            ) {
+            if keepalive_dirty || cached_keepalive_due.is_none_or(|due| now >= due) {
+                let health = keepalive_idle_paths(conn, &path_specs, &mut keepalive_last_ping, now);
+                heartbeat_standby_paths(conn, &standby_paths, &mut heartbeat_last_ping, now);
+                cached_keepalive_due = next_keepalive_due(
+                    &health,
+                    PATH_KEEPALIVE_INTERVAL,
+                    &keepalive_last_ping,
+                    &standby_paths,
+                    STANDBY_HEARTBEAT_INTERVAL,
+                    &heartbeat_last_ping,
+                    now,
+                );
+                keepalive_dirty = false;
+            }
+            if let Some(at) = cached_keepalive_due {
                 next_wake.set(Some(next_wake.get().map_or(at, |wake| wake.min(at))));
             }
         }
@@ -3558,7 +3663,7 @@ impl MpQuicTunnelConnector {
         }
     }
 
-    pub(crate) fn new_with_mp_config(
+    pub fn new_with_mp_config(
         addr: url::Url,
         config: &crate::proto::common::MpConfig,
         egress_quality: Arc<EgressQualityManager>,
@@ -3797,7 +3902,7 @@ impl MpQuicTunnelListener {
         }
     }
 
-    pub(crate) fn new_with_mp_config(
+    pub fn new_with_mp_config(
         addr: url::Url,
         config: &crate::proto::common::MpConfig,
         egress_quality: Arc<EgressQualityManager>,

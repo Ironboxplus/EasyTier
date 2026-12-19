@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
     net::SocketAddr,
-    sync::Arc,
+    sync::{Arc, Weak},
     time::{Duration, Instant},
 };
 
@@ -344,6 +344,11 @@ pub(crate) struct PathCandidate {
     probe_timeouts: bool,
     /// `MpSessionHandle::session_id()` that last validated or reported this path.
     pub(crate) session_id: u64,
+    /// Pins the `ArcInner` control-block address without keeping the underlying
+    /// carrier (`T`) alive after the live TQUIC driver drops its strong `Arc`:
+    /// prevents allocator pointer-reuse ABA on `CarrierId(Arc::as_ptr(...))`
+    /// for as long as this candidate remains tracked in `MpCandidateTable`.
+    _carrier_weak: Option<Weak<dyn MpDatagramPath>>,
 }
 
 /// XQUIC's lines for its lowest path class (`xqc_path_get_perf_class`,
@@ -631,9 +636,12 @@ pub(crate) struct MpCandidateTable {
 
 impl MpCandidateTable {
     pub(crate) fn upsert(&mut self, mut spec: MpPathSpec, now: Instant) -> &mut PathCandidate {
-        // The candidate table retains only path metadata, never a strong
-        // reference to the carrier: carrier lifetime is owned exclusively by
-        // the live TQUIC driver so retiring a path drops its carrier promptly.
+        // The candidate table never retains a strong `Arc` to the carrier
+        // (carrier lifetime is owned exclusively by the live TQUIC driver so
+        // retiring a path drops its carrier promptly), while keeping a `Weak`
+        // pins the `ArcInner` allocation address against allocator reuse ABA
+        // for the lifetime of this candidate entry.
+        let carrier_weak = spec.carrier.as_ref().map(Arc::downgrade);
         spec.carrier = None;
         let key = spec.key;
         match self.entries.entry(key) {
@@ -641,6 +649,9 @@ impl MpCandidateTable {
                 let candidate = entry.into_mut();
                 candidate.spec = spec;
                 candidate.last_seen = now;
+                if carrier_weak.is_some() {
+                    candidate._carrier_weak = carrier_weak;
+                }
                 candidate
             }
             Entry::Vacant(entry) => entry.insert(PathCandidate {
@@ -661,6 +672,7 @@ impl MpCandidateTable {
                 probe_timeouts_at: None,
                 probe_timeouts: false,
                 session_id: 0,
+                _carrier_weak: carrier_weak,
             }),
         }
     }
@@ -1962,4 +1974,62 @@ mod tests {
         );
     }
 
+    #[test]
+    fn candidate_table_drops_carrier_value_immediately_while_pinning_address_against_aba() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct DropFlagPath {
+            local: SocketAddr,
+            dropped: Arc<AtomicBool>,
+        }
+        impl Drop for DropFlagPath {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+        #[async_trait::async_trait]
+        impl MpDatagramPath for DropFlagPath {
+            fn local_addr(&self) -> SocketAddr {
+                self.local
+            }
+            fn try_send_to(&self, payload: &[u8], _remote: SocketAddr) -> std::io::Result<usize> {
+                Ok(payload.len())
+            }
+            async fn recv_from(&self, _buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+                std::future::pending().await
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let local: SocketAddr = "127.0.0.1:45501".parse().unwrap();
+        let remote: SocketAddr = "127.0.0.2:45502".parse().unwrap();
+        let carrier: Arc<dyn MpDatagramPath> = Arc::new(DropFlagPath {
+            local,
+            dropped: dropped.clone(),
+        });
+        let sp = MpPathSpec::new(CarrierKind::UdpPunch, carrier, remote, None);
+        let original_id = sp.key.carrier_id;
+
+        let mut table = MpCandidateTable::default();
+        table.upsert(sp, Instant::now());
+        // Underlying carrier T must already be dropped (strong count hit 0).
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "MpCandidateTable must not keep strong Arc to carrier"
+        );
+
+        // Allocate many new carriers of the exact same type while the candidate
+        // entry remains in `table`: none may collide with `original_id`.
+        for _ in 0..1024 {
+            let fresh: Arc<dyn MpDatagramPath> = Arc::new(DropFlagPath {
+                local,
+                dropped: Arc::new(AtomicBool::new(false)),
+            });
+            let fresh_id = path_key(&fresh, remote).carrier_id;
+            assert_ne!(
+                fresh_id, original_id,
+                "Weak pin in PathCandidate must prevent CarrierId pointer-reuse ABA"
+            );
+        }
+    }
 }
