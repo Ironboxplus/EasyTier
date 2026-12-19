@@ -469,7 +469,8 @@ mod tests {
                 .expect("WinDivert driver access is required for this acceptance test"),
         );
         let _reservation =
-            super::super::mp_carrier::KernelTcpReservation::new(client, tun.clone()).unwrap();
+            crate::socket::fake_tcp::mp_carrier::KernelTcpReservation::new(client, tun.clone())
+                .unwrap();
         let client = _reservation.stream.as_ref().unwrap();
         client.writable().await.unwrap();
         client.try_write(b"native-before").unwrap();
