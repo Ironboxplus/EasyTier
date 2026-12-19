@@ -1095,6 +1095,8 @@ impl PeerManagerCore {
             peer_session_store.clone(),
         );
         let recent_traffic = RecentTrafficTracker::new(my_peer_id);
+        #[cfg(feature = "mpquic")]
+        let mp = super::peer_manager_mp::MpPeerManagerState::new(&core_context);
         let peer_connection_admission = PeerConnectionAdmission::new(
             my_peer_id,
             context.clone(),
@@ -1103,10 +1105,10 @@ impl PeerManagerCore {
             foreign_network_manager.clone(),
             peer_session_store.clone(),
             recent_traffic.clone(),
+            #[cfg(feature = "mpquic")]
+            mp.mp_session_manager.clone(),
         );
         let route = route_algo_inst.route_arc();
-        #[cfg(feature = "mpquic")]
-        let mp = super::peer_manager_mp::MpPeerManagerState::new(&core_context);
         let outbound_packet_router = PeerOutboundPacketRouter::new(
             my_peer_id,
             context.clone(),
@@ -1995,6 +1997,8 @@ pub(crate) struct PeerConnectionAdmission {
     peer_session_store: Arc<PeerSessionStore>,
     recent_traffic: RecentTrafficTracker,
     reserved_my_peer_id_map: DashMap<String, (PeerId, usize)>,
+    #[cfg(feature = "mpquic")]
+    mp_session_manager: Arc<crate::connectivity::mp::mp_session::MpSessionManager>,
 }
 
 struct ReservedPeerId<'a> {
@@ -2022,6 +2026,8 @@ impl PeerConnectionAdmission {
         foreign_network_manager: Arc<ForeignNetworkManager>,
         peer_session_store: Arc<PeerSessionStore>,
         recent_traffic: RecentTrafficTracker,
+        #[cfg(feature = "mpquic")]
+        mp_session_manager: Arc<crate::connectivity::mp::mp_session::MpSessionManager>,
     ) -> Self {
         Self {
             my_peer_id,
@@ -2032,6 +2038,8 @@ impl PeerConnectionAdmission {
             peer_session_store,
             recent_traffic,
             reserved_my_peer_id_map: DashMap::new(),
+            #[cfg(feature = "mpquic")]
+            mp_session_manager,
         }
     }
 

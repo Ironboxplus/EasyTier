@@ -1231,7 +1231,7 @@ where
             let tunnel = crate::foundation::time::timeout(
                 DIRECT_CONNECT_TIMEOUT,
                 crate::connectivity::manual::connect_mpquic_tunnel(
-                    Some(self.peer_manager.get_peer_context()),
+                    Some(self.peer_manager.get_peer_context().as_ref()),
                     &url,
                     IpVersion::Both,
                     &self.options.udp_bind.context,

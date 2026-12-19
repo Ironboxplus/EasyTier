@@ -1089,6 +1089,7 @@ impl<TcpSocket: Send + 'static> crate::socket::SocketListener
     type Accepted = AcceptedTransport<TcpSocket>;
 
     async fn listen(&mut self) -> anyhow::Result<()> {
+        use crate::peers::context::PeerContext as _;
         let mp = self
             .peer_context
             .flags()

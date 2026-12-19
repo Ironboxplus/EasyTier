@@ -1833,7 +1833,7 @@ fn aggregate_stream_aqm(
 }
 
 fn active_session_stream_aqm(
-    conn: &tquic::Connection,
+    conn: &mut tquic::Connection,
     path_specs: &[(SocketAddr, SocketAddr)],
     standby_paths: &[(SocketAddr, SocketAddr)],
     path_registry: &RwLock<MpPathRegistry>,

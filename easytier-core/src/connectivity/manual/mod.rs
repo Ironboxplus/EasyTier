@@ -68,6 +68,7 @@ pub(crate) async fn connect_mpquic_tunnel(
     ip_version: IpVersion,
     socket_context: &SocketContext,
 ) -> anyhow::Result<Box<dyn Tunnel>> {
+    use crate::peers::context::PeerContext as _;
     let mp = peer_context
         .and_then(|ctx| ctx.flags().mp.clone())
         .unwrap_or_else(crate::config::mp::gen_default_mp_config);

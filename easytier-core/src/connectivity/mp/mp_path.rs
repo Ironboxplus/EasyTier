@@ -2007,7 +2007,13 @@ mod tests {
             local,
             dropped: dropped.clone(),
         });
-        let sp = MpPathSpec::new(CarrierKind::UdpPunch, carrier, remote, None);
+        let sp = MpPathSpec::new(
+            carrier,
+            remote,
+            ResourceGroupId::local_endpoint(local),
+            ResourceGroupId::remote_endpoint(remote),
+            CarrierKind::UdpPunch,
+        );
         let original_id = sp.key.carrier_id;
 
         let mut table = MpCandidateTable::default();

@@ -3849,7 +3849,7 @@ impl MpSessionManager {
             .map(|(peer_id, (handle, _))| (*peer_id, handle.clone()))
             .collect();
         let standalone_deadline =
-            tokio::time::Instant::now() + RUNTIME_SNAPSHOT_DEADLINE;
+            tokio::time::Instant::now() + RUNTIME_SNAPSHOT_OVERALL_DEADLINE;
         let sampled_standalone: HashMap<PeerId, Vec<MpPathTelemetry>> = futures::stream::iter(
             standalone_queries.into_iter().map(|(peer_id, handle)| async move {
                 let sampled =
