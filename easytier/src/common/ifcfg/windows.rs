@@ -133,10 +133,10 @@ impl WindowsIfConfiger {
                     )
                 };
                 if status != NO_ERROR.0 {
-                    return Err(Error::RouteError(Some(format!(
+                    return Err(Error::AnyhowError(anyhow::anyhow!(
                         "GetBestInterfaceEx failed for {target}: {}",
                         format_win_error(status)
-                    ))));
+                    )));
                 }
                 best_ifindex
             }
@@ -156,10 +156,10 @@ impl WindowsIfConfiger {
             )
         };
         if status != NO_ERROR {
-            return Err(Error::RouteError(Some(format!(
+            return Err(Error::AnyhowError(anyhow::anyhow!(
                 "GetBestRoute2 failed for {target} via ifindex {output_ifindex}: {}",
                 format_win_error(status.0)
-            ))));
+            )));
         }
 
         let gateway = Self::ip_address(&route.NextHop).filter(|gateway| !gateway.is_unspecified());

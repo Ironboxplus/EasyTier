@@ -345,10 +345,8 @@ impl stack::Tun for WinDivertTun {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tunnel::fake_tcp::packet::{build_tcp_packet, parse_ip_packet};
-    use pnet::{
-        packet::{Packet, tcp::TcpFlags},
-        util::MacAddr,
+    use crate::socket::fake_tcp::packet::{
+        MacAddr, TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_RST, build_tcp_packet, parse_ip_packet,
     };
 
     // The dependency exposes these helpers only through its sys crate. Match
@@ -390,8 +388,8 @@ mod tests {
             "invalid guard filter at {position}: {filter:?}"
         );
         let eth = build_tcp_packet(
-            MacAddr::zero(),
-            MacAddr::zero(),
+            MacAddr::from_bytes(&[0; 6]),
+            MacAddr::from_bytes(&[0; 6]),
             src,
             dst,
             100,
@@ -429,18 +427,18 @@ mod tests {
             let remote = remote.parse().unwrap();
             let unrelated = unrelated.parse().unwrap();
             let (learning, owned) = ownership_filters(remote, local).unwrap();
-            assert!(matches(&learning, remote, local, TcpFlags::ACK, b"quic"));
-            assert!(!matches(&learning, remote, local, TcpFlags::ACK, b""));
-            assert!(!matches(&learning, local, remote, TcpFlags::ACK, b"native"));
-            for flag in [TcpFlags::ACK, TcpFlags::FIN | TcpFlags::ACK, TcpFlags::RST] {
+            assert!(matches(&learning, remote, local, TCP_FLAG_ACK, b"quic"));
+            assert!(!matches(&learning, remote, local, TCP_FLAG_ACK, b""));
+            assert!(!matches(&learning, local, remote, TCP_FLAG_ACK, b"native"));
+            for flag in [TCP_FLAG_ACK, TCP_FLAG_FIN | TCP_FLAG_ACK, TCP_FLAG_RST] {
                 assert!(matches(&owned, remote, local, flag, b""));
                 assert!(matches(&owned, local, remote, flag, b""));
                 assert!(!matches(&owned, unrelated, local, flag, b""));
                 assert!(!matches(&owned, local, unrelated, flag, b""));
             }
             let wrong_port = SocketAddr::new(remote.ip(), remote.port() + 1);
-            assert!(!matches(&owned, wrong_port, local, TcpFlags::ACK, b"quic"));
-            assert!(!matches(&owned, local, wrong_port, TcpFlags::ACK, b"quic"));
+            assert!(!matches(&owned, wrong_port, local, TCP_FLAG_ACK, b"quic"));
+            assert!(!matches(&owned, local, wrong_port, TCP_FLAG_ACK, b"quic"));
         }
         assert!(
             ownership_filters(
@@ -471,7 +469,7 @@ mod tests {
                 .expect("WinDivert driver access is required for this acceptance test"),
         );
         let _reservation =
-            super::super::super::KernelTcpReservation::new(client, tun.clone()).unwrap();
+            super::super::mp_carrier::KernelTcpReservation::new(client, tun.clone()).unwrap();
         let client = _reservation.stream.as_ref().unwrap();
         client.writable().await.unwrap();
         client.try_write(b"native-before").unwrap();
@@ -489,7 +487,7 @@ mod tests {
                 let packet = packet.freeze();
                 let (_, _, ip, tcp) = parse_ip_packet(&packet).unwrap();
                 if ip.get_destination() == local.ip()
-                    && tcp.get_destination() == local.port()
+                    && tcp.dst_port() == local.port()
                     && !tcp.payload().is_empty()
                 {
                     break packet;
@@ -499,8 +497,8 @@ mod tests {
         .await
         .unwrap();
         let (_, _, _, tcp) = parse_ip_packet(&peer_data).unwrap();
-        let sequence = tcp.get_acknowledgement();
-        let ack = tcp.get_sequence().wrapping_add(8);
+        let sequence = tcp.ack_number().0 as u32;
+        let ack = (tcp.seq_number().0 as u32).wrapping_add(8);
         let mut byte = [0u8; 1];
         assert!(
             matches!(client.try_read(&mut byte), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
@@ -513,13 +511,13 @@ mod tests {
                 .is_err()
         );
         let raw = build_tcp_packet(
-            MacAddr::zero(),
-            MacAddr::zero(),
+            MacAddr::from_bytes(&[0; 6]),
+            MacAddr::from_bytes(&[0; 6]),
             local,
             remote,
             sequence,
             ack,
-            TcpFlags::ACK,
+            TCP_FLAG_ACK,
             Some(b"raw-pass"),
         );
         tun.try_send(&raw).unwrap();

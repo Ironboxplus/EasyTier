@@ -10,13 +10,45 @@ use cidr::Ipv4Inet;
 use cidr::Ipv6Inet;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::ptr;
-use winapi::shared::{ifdef::NET_LUID, netioapi::*, nldef::*, winerror::*, ws2def::*};
+use winapi::shared::{guiddef::GUID, ifdef::NET_LUID, netioapi::*, nldef::*, winerror::*, ws2def::*};
 
 pub struct InterfaceLuid {
     luid: NET_LUID,
 }
 
 impl InterfaceLuid {
+    pub fn new(luid_value: u64) -> Self {
+        InterfaceLuid {
+            luid: winapi::shared::ifdef::NET_LUID_LH { Value: luid_value },
+        }
+    }
+
+    pub fn luid(&self) -> NET_LUID {
+        self.luid
+    }
+
+    pub fn get_interface(&self) -> Result<MIB_IF_ROW2, NETIO_STATUS> {
+        let mut row = MIB_IF_ROW2 {
+            InterfaceLuid: self.luid,
+            ..MIB_IF_ROW2::default()
+        };
+        let result = unsafe { GetIfEntry2(&mut row) };
+        if NO_ERROR == result {
+            Ok(row)
+        } else {
+            Err(result)
+        }
+    }
+
+    pub fn get_guid(&self) -> Result<GUID, NETIO_STATUS> {
+        let mut interface_guid = GUID::default();
+        let result = unsafe { ConvertInterfaceLuidToGuid(&self.luid, &mut interface_guid) };
+        if NO_ERROR == result {
+            Ok(interface_guid)
+        } else {
+            Err(result)
+        }
+    }
     /// luid_from_index function converts a local index for a network interface to the locally unique identifier (LUID) for the interface.
     /// https://docs.microsoft.com/en-us/windows/desktop/api/netioapi/nf-netioapi-convertinterfaceindextoluid
     pub fn luid_from_index(interface_index: u32) -> Result<Self, NETIO_STATUS> {

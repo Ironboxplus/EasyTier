@@ -23,13 +23,13 @@ pub(crate) struct FakeTcpMpPathError {
     pub(crate) error: TunnelError,
 }
 
-struct KernelTcpReservation {
-    stream: Option<TcpStream>,
+pub(super) struct KernelTcpReservation {
+    pub(super) stream: Option<TcpStream>,
     _tun: Arc<dyn stack::Tun>,
 }
 
 impl KernelTcpReservation {
-    fn new(stream: TcpStream, tun: Arc<dyn stack::Tun>) -> std::io::Result<Self> {
+    pub(super) fn new(stream: TcpStream, tun: Arc<dyn stack::Tun>) -> std::io::Result<Self> {
         #[cfg(windows)]
         socket2::SockRef::from(&stream).set_linger(Some(std::time::Duration::ZERO))?;
         Ok(Self {
