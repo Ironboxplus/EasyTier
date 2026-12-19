@@ -1,6 +1,10 @@
 use bytes::Bytes;
 use bytes::BytesMut;
 use nix::libc;
+use smoltcp::wire::{
+    IPV4_HEADER_LEN, IPV6_HEADER_LEN, IpAddress, IpProtocol, Ipv4Packet, Ipv6Packet,
+    TCP_HEADER_LEN, TcpPacket, TcpSeqNumber,
+};
 use std::ffi::CString;
 use std::io;
 use std::mem;
@@ -15,12 +19,14 @@ use tokio::sync::Mutex;
 use crate::socket::fake_tcp::stack;
 
 const ETH_HDR_LEN: usize = 14;
+const ETH_TYPE_OFFSET: u32 = 12;
 const ETHERTYPE_IPV4: u16 = 0x0800;
 const ETHERTYPE_IPV6: u16 = 0x86DD;
 const IPPROTO_TCP_U32: u32 = 6;
 
 const BPF_LD: u16 = 0x00;
 const BPF_LDX: u16 = 0x01;
+const BPF_ALU: u16 = 0x04;
 const BPF_JMP: u16 = 0x05;
 const BPF_RET: u16 = 0x06;
 
@@ -32,6 +38,8 @@ const BPF_ABS: u16 = 0x20;
 const BPF_IND: u16 = 0x40;
 const BPF_MSH: u16 = 0xa0;
 
+const BPF_AND: u16 = 0x50;
+
 const BPF_JA: u16 = 0x00;
 const BPF_JEQ: u16 = 0x10;
 const BPF_JSET: u16 = 0x40;
@@ -40,9 +48,75 @@ const BPF_K: u16 = 0x00;
 
 const SOL_PACKET: i32 = 263;
 const PACKET_STATISTICS: i32 = 6;
+const PACKET_VNET_HDR: i32 = 15;
+const VNET_HDR_LEN: usize = 10;
+const VIRTIO_NET_HDR_F_NEEDS_CSUM: u8 = 0x01;
+const VIRTIO_NET_HDR_GSO_NONE: u8 = 0;
+const VIRTIO_NET_HDR_GSO_TCPV4: u8 = 1;
+const VIRTIO_NET_HDR_GSO_TCPV6: u8 = 4;
+const VIRTIO_NET_HDR_GSO_ECN: u8 = 0x80;
+
+const ARPHRD_ETHER: u16 = 1;
+const ARPHRD_PPP: u16 = 512;
+const ARPHRD_RAWIP: u16 = 519;
+const ARPHRD_TUNNEL: u16 = 768;
+const ARPHRD_TUNNEL6: u16 = 769;
+const ARPHRD_LOOPBACK: u16 = 772;
+const ARPHRD_NONE: u16 = 0xFFFE;
 
 const DEFAULT_RCVBUF_BYTES: i32 = 32 * 1024 * 1024;
 const IPV4_FRAGMENT_OFFSET_MASK: u32 = 0x1fff;
+const BPF_ACCEPT_SNAPLEN: u32 = 0x0004_0000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinkLayer {
+    /// 14-byte Ethernet header on AF_PACKET SOCK_RAW (`ARPHRD_ETHER`, `ARPHRD_LOOPBACK`).
+    Ethernet,
+    /// 0-byte L2 header on AF_PACKET SOCK_RAW (`ARPHRD_NONE`, `ARPHRD_RAWIP` cellular `rmnet_data*`, TUN/PPP).
+    RawIp,
+}
+
+impl LinkLayer {
+    const fn header_len(self) -> usize {
+        match self {
+            Self::Ethernet => ETH_HDR_LEN,
+            Self::RawIp => 0,
+        }
+    }
+}
+
+fn link_layer_from_arphrd(arphrd: u16) -> io::Result<LinkLayer> {
+    match arphrd {
+        ARPHRD_ETHER | ARPHRD_LOOPBACK => Ok(LinkLayer::Ethernet),
+        ARPHRD_NONE | ARPHRD_RAWIP | ARPHRD_TUNNEL | ARPHRD_TUNNEL6 | ARPHRD_PPP => {
+            Ok(LinkLayer::RawIp)
+        }
+        other => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("unsupported interface link layer arphrd={other}"),
+        )),
+    }
+}
+
+fn detect_link_layer(fd: i32, interface_name: &str) -> io::Result<LinkLayer> {
+    let bytes = interface_name.as_bytes();
+    if bytes.len() >= libc::IFNAMSIZ {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "interface name too long",
+        ));
+    }
+    let mut ifr: libc::ifreq = unsafe { mem::zeroed() };
+    for (dst, &src) in ifr.ifr_name.iter_mut().zip(bytes.iter()) {
+        *dst = src as libc::c_char;
+    }
+    let ret = unsafe { libc::ioctl(fd, libc::SIOCGIFHWADDR as _, &mut ifr) };
+    if ret != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let arphrd = unsafe { ifr.ifr_ifru.ifru_hwaddr.sa_family };
+    link_layer_from_arphrd(arphrd)
+}
 
 fn stmt(code: u16, k: u32) -> libc::sock_filter {
     libc::sock_filter {
@@ -197,6 +271,7 @@ impl BpfBuilder {
 }
 
 fn build_tcp_filter(
+    link_layer: LinkLayer,
     src_addr: Option<SocketAddr>,
     dst_addr: SocketAddr,
 ) -> io::Result<Vec<libc::sock_filter>> {
@@ -209,18 +284,39 @@ fn build_tcp_filter(
         ));
     }
 
+    let l2 = link_layer.header_len() as u32;
     let mut b = BpfBuilder::new();
     let l_accept = b.new_label();
     let l_reject = b.new_label();
 
+    let l_l3_ok = b.new_label();
+    match link_layer {
+        LinkLayer::Ethernet => {
+            let expected_ethertype = if dst_addr.is_ipv4() {
+                u32::from(ETHERTYPE_IPV4)
+            } else {
+                u32::from(ETHERTYPE_IPV6)
+            };
+            b.push(stmt(BPF_LD | BPF_H | BPF_ABS, ETH_TYPE_OFFSET));
+            b.push_jeq(expected_ethertype, l_l3_ok, l_reject);
+        }
+        LinkLayer::RawIp => {
+            let expected_version = if dst_addr.is_ipv4() { 0x40 } else { 0x60 };
+            b.push(stmt(BPF_LD | BPF_B | BPF_ABS, 0));
+            b.push(stmt(BPF_ALU | BPF_AND | BPF_K, 0xf0));
+            b.push_jeq(expected_version, l_l3_ok, l_reject);
+        }
+    }
+    b.set_label(l_l3_ok);
+
     if dst_addr.is_ipv4() {
         let l_v4_proto_ok = b.new_label();
-        b.push(stmt(BPF_LD | BPF_B | BPF_ABS, 9));
+        b.push(stmt(BPF_LD | BPF_B | BPF_ABS, l2 + 9));
         b.push_jeq(IPPROTO_TCP_U32, l_v4_proto_ok, l_reject);
 
         b.set_label(l_v4_proto_ok);
         let l_v4_fragment_ok = b.new_label();
-        b.push(stmt(BPF_LD | BPF_H | BPF_ABS, 6));
+        b.push(stmt(BPF_LD | BPF_H | BPF_ABS, l2 + 6));
         b.push_jset(IPV4_FRAGMENT_OFFSET_MASK, l_reject, l_v4_fragment_ok);
 
         b.set_label(l_v4_fragment_ok);
@@ -229,7 +325,7 @@ fn build_tcp_filter(
             _ => unreachable!(),
         };
         let l_v4_dstip_ok = b.new_label();
-        b.push(stmt(BPF_LD | BPF_W | BPF_ABS, 16));
+        b.push(stmt(BPF_LD | BPF_W | BPF_ABS, l2 + 16));
         b.push_jeq(dst_ip, l_v4_dstip_ok, l_reject);
 
         b.set_label(l_v4_dstip_ok);
@@ -239,27 +335,27 @@ fn build_tcp_filter(
                 _ => unreachable!(),
             };
             let l_v4_srcip_ok = b.new_label();
-            b.push(stmt(BPF_LD | BPF_W | BPF_ABS, 12));
+            b.push(stmt(BPF_LD | BPF_W | BPF_ABS, l2 + 12));
             b.push_jeq(src_ip, l_v4_srcip_ok, l_reject);
             b.set_label(l_v4_srcip_ok);
         }
 
-        b.push(stmt(BPF_LDX | BPF_B | BPF_MSH, 0));
+        b.push(stmt(BPF_LDX | BPF_B | BPF_MSH, l2));
 
         let l_v4_dstport_ok = b.new_label();
-        b.push(stmt(BPF_LD | BPF_H | BPF_IND, 2));
+        b.push(stmt(BPF_LD | BPF_H | BPF_IND, l2 + 2));
         b.push_jeq(dst_addr.port() as u32, l_v4_dstport_ok, l_reject);
 
         b.set_label(l_v4_dstport_ok);
         if let Some(src) = src_addr {
-            b.push(stmt(BPF_LD | BPF_H | BPF_IND, 0));
+            b.push(stmt(BPF_LD | BPF_H | BPF_IND, l2));
             b.push_jeq(src.port() as u32, l_accept, l_reject);
         } else {
             b.push_ja(l_accept);
         }
     } else {
         let l_v6_proto_ok = b.new_label();
-        b.push(stmt(BPF_LD | BPF_B | BPF_ABS, 6));
+        b.push(stmt(BPF_LD | BPF_B | BPF_ABS, l2 + 6));
         b.push_jeq(IPPROTO_TCP_U32, l_v6_proto_ok, l_reject);
 
         b.set_label(l_v6_proto_ok);
@@ -268,10 +364,10 @@ fn build_tcp_filter(
             _ => unreachable!(),
         };
         for (i, chunk) in dst_ip.as_chunks::<4>().0.iter().enumerate() {
-            let off = 24 + (i * 4);
+            let off = l2 + 24 + (i as u32 * 4);
             let v = u32::from_be_bytes(*chunk);
             let l_v6_dstip_word_ok = b.new_label();
-            b.push(stmt(BPF_LD | BPF_W | BPF_ABS, off as u32));
+            b.push(stmt(BPF_LD | BPF_W | BPF_ABS, off));
             b.push_jeq(v, l_v6_dstip_word_ok, l_reject);
             b.set_label(l_v6_dstip_word_ok);
         }
@@ -282,22 +378,22 @@ fn build_tcp_filter(
                 _ => unreachable!(),
             };
             for (i, chunk) in src_ip.as_chunks::<4>().0.iter().enumerate() {
-                let off = 8 + (i * 4);
+                let off = l2 + 8 + (i as u32 * 4);
                 let v = u32::from_be_bytes(*chunk);
                 let l_v6_srcip_word_ok = b.new_label();
-                b.push(stmt(BPF_LD | BPF_W | BPF_ABS, off as u32));
+                b.push(stmt(BPF_LD | BPF_W | BPF_ABS, off));
                 b.push_jeq(v, l_v6_srcip_word_ok, l_reject);
                 b.set_label(l_v6_srcip_word_ok);
             }
         }
 
         let l_v6_dstport_ok = b.new_label();
-        b.push(stmt(BPF_LD | BPF_H | BPF_ABS, 42));
+        b.push(stmt(BPF_LD | BPF_H | BPF_ABS, l2 + 42));
         b.push_jeq(dst_addr.port() as u32, l_v6_dstport_ok, l_reject);
 
         b.set_label(l_v6_dstport_ok);
         if let Some(src) = src_addr {
-            b.push(stmt(BPF_LD | BPF_H | BPF_ABS, 40));
+            b.push(stmt(BPF_LD | BPF_H | BPF_ABS, l2 + 40));
             b.push_jeq(src.port() as u32, l_accept, l_reject);
         } else {
             b.push_ja(l_accept);
@@ -305,7 +401,7 @@ fn build_tcp_filter(
     }
 
     b.set_label(l_accept);
-    b.push(stmt(BPF_RET | BPF_K, 0xFFFF));
+    b.push(stmt(BPF_RET | BPF_K, BPF_ACCEPT_SNAPLEN));
 
     b.set_label(l_reject);
     b.push(stmt(BPF_RET | BPF_K, 0));
@@ -333,6 +429,232 @@ fn normalize_rx_packet(packet: &[u8], link_addr: &libc::sockaddr_ll) -> io::Resu
     frame[12..14].copy_from_slice(&ether_type.to_be_bytes());
     frame[ETH_HDR_LEN..].copy_from_slice(packet);
     Ok(frame)
+}
+
+fn ip_packet_end_in_eth_frame(frame: &[u8]) -> usize {
+    let Some(ip) = frame.get(ETH_HDR_LEN..) else {
+        return frame.len();
+    };
+    match ip.first().map(|b| b >> 4) {
+        Some(4) => {
+            if let Ok(v4) = Ipv4Packet::new_checked(ip) {
+                let total = usize::from(v4.total_len());
+                if total >= usize::from(v4.header_len()) {
+                    return (ETH_HDR_LEN + total).min(frame.len());
+                }
+            }
+            frame.len()
+        }
+        Some(6) => {
+            if let Ok(v6) = Ipv6Packet::new_checked(ip) {
+                let payload = usize::from(v6.payload_len());
+                if payload > 0 {
+                    return (ETH_HDR_LEN + IPV6_HEADER_LEN + payload).min(frame.len());
+                }
+            }
+            frame.len()
+        }
+        _ => frame.len(),
+    }
+}
+
+/// Completes a Linux `CHECKSUM_PARTIAL` (`VIRTIO_NET_HDR_F_NEEDS_CSUM`)
+/// transport checksum in place. Linux leaves the uninverted 1's-complement
+/// pseudo-header sum at `csum_start + csum_offset`; summing every 16-bit word
+/// from `csum_start` through the IP packet end (including that field) and
+/// inverting yields the final RFC 793 / RFC 1071 checksum.
+fn complete_partial_checksum(
+    frame: &mut [u8],
+    csum_start: usize,
+    csum_offset: usize,
+) -> io::Result<()> {
+    let csum_at = csum_start
+        .checked_add(csum_offset)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "checksum offset overflow"))?;
+    let csum_end = csum_at
+        .checked_add(2)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "checksum offset overflow"))?;
+    let end = ip_packet_end_in_eth_frame(frame);
+    if csum_end > end {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "checksum offset out of packet bounds",
+        ));
+    }
+    let slice = &frame[csum_start..end];
+    let mut sum: u32 = 0;
+    let mut chunks = slice.chunks_exact(2);
+    for pair in &mut chunks {
+        sum += u32::from(u16::from_be_bytes([pair[0], pair[1]]));
+    }
+    if let Some(&odd) = chunks.remainder().first() {
+        sum += u32::from(odd) << 8;
+    }
+    while sum > 0xffff {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    let checksum = !(sum as u16);
+    frame[csum_at..csum_end].copy_from_slice(&checksum.to_be_bytes());
+    Ok(())
+}
+
+// Segment reconstruction adapted from WireGuard/wireguard-go,
+// tun/offload_linux.go:gsoSplit (MIT, Copyright (C) 2017-2025 WireGuard LLC).
+// Works identically for both 14B Ethernet (`LinkLayer::Ethernet`) and 0B pure
+// IP interfaces (`LinkLayer::RawIp`, e.g., TUN / cellular `rmnet_data*`).
+fn decode_vnet_packet(
+    link_layer: LinkLayer,
+    data: &[u8],
+    link_addr: &libc::sockaddr_ll,
+    mut emit: impl FnMut(Vec<u8>),
+) -> io::Result<()> {
+    let header = data
+        .get(..VNET_HDR_LEN)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "short packet offload header"))?;
+    let raw_frame = &data[VNET_HDR_LEN..];
+    let flags = header[0];
+    let gso_type = header[1] & !VIRTIO_NET_HDR_GSO_ECN;
+    let gso_size = usize::from(u16::from_ne_bytes([header[4], header[5]]));
+    let csum_start = usize::from(u16::from_ne_bytes([header[6], header[7]]));
+    let csum_offset = usize::from(u16::from_ne_bytes([header[8], header[9]]));
+
+    let (mut frame, csum_start_eth) = match link_layer {
+        LinkLayer::Ethernet => {
+            if raw_frame.len() < ETH_HDR_LEN {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "short ethernet frame",
+                ));
+            }
+            (raw_frame.to_vec(), csum_start)
+        }
+        LinkLayer::RawIp => {
+            let normalized = normalize_rx_packet(raw_frame, link_addr)?;
+            (normalized, csum_start.saturating_add(ETH_HDR_LEN))
+        }
+    };
+
+    if gso_type == VIRTIO_NET_HDR_GSO_NONE {
+        if flags & VIRTIO_NET_HDR_F_NEEDS_CSUM != 0 {
+            complete_partial_checksum(&mut frame, csum_start_eth, csum_offset)?;
+        }
+        emit(frame);
+        return Ok(());
+    }
+
+    if !matches!(gso_type, VIRTIO_NET_HDR_GSO_TCPV4 | VIRTIO_NET_HDR_GSO_TCPV6) || gso_size == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid TCP offload metadata",
+        ));
+    }
+
+    let ip_slice = &frame[ETH_HDR_LEN..];
+    let (ip_hdr_len, packet_len, src_ip, dst_ip, v4_ident) = match gso_type {
+        VIRTIO_NET_HDR_GSO_TCPV4 => {
+            let v4 = Ipv4Packet::new_checked(ip_slice).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid offloaded IPv4 packet")
+            })?;
+            let hdr_len = usize::from(v4.header_len());
+            if hdr_len < IPV4_HEADER_LEN || v4.next_header() != IpProtocol::Tcp {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid offloaded IPv4 TCP header",
+                ));
+            }
+            let total = usize::from(v4.total_len());
+            let pkt_len = if total == 0 {
+                frame.len()
+            } else {
+                ETH_HDR_LEN + total
+            };
+            (
+                hdr_len,
+                pkt_len,
+                IpAddress::Ipv4(v4.src_addr()),
+                IpAddress::Ipv4(v4.dst_addr()),
+                Some(v4.ident()),
+            )
+        }
+        VIRTIO_NET_HDR_GSO_TCPV6 => {
+            let v6 = Ipv6Packet::new_checked(ip_slice).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid offloaded IPv6 packet")
+            })?;
+            if v6.next_header() != IpProtocol::Tcp {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid offloaded IPv6 TCP header",
+                ));
+            }
+            let payload_len = usize::from(v6.payload_len());
+            let pkt_len = if payload_len == 0 {
+                frame.len()
+            } else {
+                ETH_HDR_LEN + IPV6_HEADER_LEN + payload_len
+            };
+            (
+                IPV6_HEADER_LEN,
+                pkt_len,
+                IpAddress::Ipv6(v6.src_addr()),
+                IpAddress::Ipv6(v6.dst_addr()),
+                None,
+            )
+        }
+        _ => unreachable!(),
+    };
+
+    let tcp_at = ETH_HDR_LEN + ip_hdr_len;
+    if packet_len > frame.len() || tcp_at + TCP_HEADER_LEN > packet_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid offloaded TCP boundaries",
+        ));
+    }
+    let tcp = TcpPacket::new_checked(&frame[tcp_at..packet_len]).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidData, "invalid offloaded TCP segment")
+    })?;
+    let tcp_hdr_len = usize::from(tcp.header_len());
+    let payload_at = tcp_at + tcp_hdr_len;
+    if tcp_hdr_len < TCP_HEADER_LEN || payload_at >= packet_len || tcp.syn() || tcp.rst() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid offloaded TCP boundaries",
+        ));
+    }
+    let base_seq = tcp.seq_number().0 as u32;
+    let payload = &frame[payload_at..packet_len];
+    for (index, chunk) in payload.chunks(gso_size).enumerate() {
+        let mut packet = Vec::with_capacity(payload_at + chunk.len());
+        packet.extend_from_slice(&frame[..payload_at]);
+        packet.extend_from_slice(chunk);
+
+        let mut seg_tcp = TcpPacket::new_unchecked(&mut packet[tcp_at..]);
+        seg_tcp.set_seq_number(TcpSeqNumber(
+            base_seq.wrapping_add((index * gso_size) as u32) as i32,
+        ));
+        if (index + 1) * gso_size < payload.len() {
+            seg_tcp.set_fin(false);
+            seg_tcp.set_psh(false);
+        }
+        if index != 0 {
+            seg_tcp.set_cwr(false);
+        }
+        seg_tcp.fill_checksum(&src_ip, &dst_ip);
+
+        if let Some(base_ident) = v4_ident {
+            let ip_len = (packet.len() - ETH_HDR_LEN) as u16;
+            let mut seg_ip = Ipv4Packet::new_unchecked(&mut packet[ETH_HDR_LEN..]);
+            seg_ip.set_total_len(ip_len);
+            seg_ip.set_ident(base_ident.wrapping_add(index as u16));
+            seg_ip.fill_checksum();
+        } else {
+            let ip_payload_len = (packet.len() - ETH_HDR_LEN - IPV6_HEADER_LEN) as u16;
+            let mut seg_ip = Ipv6Packet::new_unchecked(&mut packet[ETH_HDR_LEN..]);
+            seg_ip.set_payload_len(ip_payload_len);
+        }
+        emit(packet);
+    }
+    Ok(())
 }
 
 #[repr(C)]
@@ -395,6 +717,7 @@ fn read_packet_socket_stats(fd: i32) -> io::Result<PacketSocketStats> {
 pub struct LinuxBpfTun {
     fd: Arc<OwnedFd>,
     ifindex: i32,
+    link_layer: LinkLayer,
     stop: Arc<AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
     recv_queue: Mutex<tokio::sync::mpsc::Receiver<Vec<u8>>>,
@@ -420,17 +743,36 @@ impl LinuxBpfTun {
             SocketAddr::V4(_) => ETHERTYPE_IPV4,
             SocketAddr::V6(_) => ETHERTYPE_IPV6,
         };
-        // Enable reception only after the filter is installed. Attaching a filter
-        // does not remove packets already queued from other interfaces.
-        let fd = unsafe { libc::socket(libc::AF_PACKET, libc::SOCK_DGRAM, 0) };
+        // Keep SOCK_RAW so PACKET_VNET_HDR is accepted by the kernel (af_packet.c
+        // rejects PACKET_VNET_HDR on SOCK_DGRAM with -EINVAL), and parameterize
+        // L2 offsets by detected interface link layer (14B Ethernet vs 0B RawIp).
+        // Protocol stays 0 until the BPF filter is attached so no unmatched
+        // packets enter the socket queue during setup.
+        let fd = unsafe { libc::socket(libc::AF_PACKET, libc::SOCK_RAW, 0) };
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
         let fd = Arc::new(unsafe { OwnedFd::from_raw_fd(fd) });
 
+        let link_layer = detect_link_layer(fd.as_ref().as_raw_fd(), interface_name)?;
+
+        let vnet_enabled: i32 = 1;
+        let vnet_ret = unsafe {
+            libc::setsockopt(
+                fd.as_ref().as_raw_fd(),
+                SOL_PACKET,
+                PACKET_VNET_HDR,
+                &vnet_enabled as *const _ as *const libc::c_void,
+                mem::size_of_val(&vnet_enabled) as u32,
+            )
+        };
+        if vnet_ret != 0 {
+            return Err(io::Error::last_os_error());
+        }
+
         let actual_rcvbuf = set_socket_rcvbuf(fd.as_ref().as_raw_fd(), DEFAULT_RCVBUF_BYTES)?;
 
-        let filter = build_tcp_filter(src_addr, dst_addr)?;
+        let filter = build_tcp_filter(link_layer, src_addr, dst_addr)?;
         let mut prog = libc::sock_fprog {
             len: filter
                 .len()
@@ -491,7 +833,7 @@ impl LinuxBpfTun {
         let worker = std::thread::spawn(move || {
             // Keep the packet socket alive until the detached worker actually exits.
             let _fd_guard = fd_guard;
-            let mut buf = vec![0u8; 65536];
+            let mut buf = vec![0u8; VNET_HDR_LEN + 65536 + ETH_HDR_LEN];
             let mut stats_enabled = true;
             let mut total_packets: u64 = 0;
             let mut total_drops: u64 = 0;
@@ -524,16 +866,28 @@ impl LinuxBpfTun {
                 if n == 0 {
                     continue;
                 }
-                let Ok(data) = normalize_rx_packet(&buf[..n as usize], &link_addr) else {
-                    continue;
-                };
                 total_bytes = total_bytes.wrapping_add(n as u64);
-                match tx.try_send(data) {
-                    Ok(()) => {}
-                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                        dropped_by_queue_full = dropped_by_queue_full.wrapping_add(1);
-                    }
-                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break,
+                let mut closed = false;
+                if let Err(error) =
+                    decode_vnet_packet(link_layer, &buf[..n as usize], &link_addr, |data| {
+                        if closed {
+                            return;
+                        }
+                        match tx.try_send(data) {
+                            Ok(()) => {}
+                            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                                dropped_by_queue_full = dropped_by_queue_full.wrapping_add(1);
+                            }
+                            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                                closed = true;
+                            }
+                        }
+                    })
+                {
+                    tracing::warn!(?error, "invalid packet offload metadata, packet dropped");
+                }
+                if closed {
+                    break;
                 }
 
                 if last_stats_log.elapsed() >= Duration::from_secs(1) {
@@ -588,6 +942,7 @@ impl LinuxBpfTun {
         tracing::info!(
             interface_name,
             ifindex,
+            ?link_layer,
             desired_rcvbuf = DEFAULT_RCVBUF_BYTES,
             actual_rcvbuf,
             "LinuxBpfTun created with filter {:?}",
@@ -597,6 +952,7 @@ impl LinuxBpfTun {
         Ok(Self {
             fd,
             ifindex,
+            link_layer,
             stop,
             worker: Some(worker),
             recv_queue: Mutex::new(rx),
@@ -639,8 +995,8 @@ impl stack::Tun for LinuxBpfTun {
                 "packet too short",
             ));
         }
-        let payload = &packet[ETH_HDR_LEN..];
-        let protocol = ether_type_for_ip(payload)?;
+        let ip_payload = &packet[ETH_HDR_LEN..];
+        let protocol = ether_type_for_ip(ip_payload)?;
         let frame_protocol = u16::from_be_bytes([packet[12], packet[13]]);
         if frame_protocol != protocol {
             return Err(io::Error::new(
@@ -653,23 +1009,38 @@ impl stack::Tun for LinuxBpfTun {
         addr.sll_family = libc::AF_PACKET as u16;
         addr.sll_protocol = protocol.to_be();
         addr.sll_ifindex = self.ifindex;
-        addr.sll_halen = 6;
-        addr.sll_addr[..6].copy_from_slice(&packet[..6]);
-
-        let ret = unsafe {
-            libc::sendto(
-                self.fd.as_ref().as_raw_fd(),
-                payload.as_ptr() as *const libc::c_void,
-                payload.len(),
-                0,
-                &addr as *const _ as *const libc::sockaddr,
-                mem::size_of::<libc::sockaddr_ll>() as u32,
-            )
+        let wire_payload: &[u8] = match self.link_layer {
+            LinkLayer::Ethernet => {
+                addr.sll_halen = 6;
+                addr.sll_addr[..6].copy_from_slice(&packet[..6]);
+                packet.as_ref()
+            }
+            LinkLayer::RawIp => ip_payload,
         };
+
+        // PACKET_VNET_HDR also applies to sends. The zero offload header
+        // declares the already-checksummed frame as one non-offloaded segment.
+        let header = [0u8; VNET_HDR_LEN];
+        let mut vectors = [
+            libc::iovec {
+                iov_base: header.as_ptr() as *mut libc::c_void,
+                iov_len: header.len(),
+            },
+            libc::iovec {
+                iov_base: wire_payload.as_ptr() as *mut libc::c_void,
+                iov_len: wire_payload.len(),
+            },
+        ];
+        let mut message: libc::msghdr = unsafe { mem::zeroed() };
+        message.msg_name = &mut addr as *mut _ as *mut libc::c_void;
+        message.msg_namelen = mem::size_of_val(&addr) as u32;
+        message.msg_iov = vectors.as_mut_ptr();
+        message.msg_iovlen = vectors.len() as _;
+        let ret = unsafe { libc::sendmsg(self.fd.as_ref().as_raw_fd(), &message, 0) };
         if ret < 0 {
             return Err(std::io::Error::last_os_error());
         }
-        if ret as usize != payload.len() {
+        if ret as usize != header.len() + wire_payload.len() {
             return Err(io::Error::new(
                 io::ErrorKind::WriteZero,
                 "partial packet socket write",
@@ -1207,7 +1578,7 @@ mod tests {
             .await
             .expect("timed out waiting for Ethernet packet")?;
         assert_eq!(n, frame.len());
-        assert!(received[..6].iter().all(|byte| *byte == 0));
+        assert_eq!(&received[..6], &frame[..6]);
         assert_eq!(&received[6..12], &frame[6..12]);
         assert_eq!(&received[12..14], &frame[12..14]);
         assert_eq!(&received[ETH_HDR_LEN..], &frame[ETH_HDR_LEN..]);
@@ -1538,5 +1909,190 @@ mod tests {
         );
         assert_eq!(tcp.payload(), payload);
         Ok(())
+    }
+
+    fn ipv6_tcp_pseudo_sum(src: std::net::Ipv6Addr, dst: std::net::Ipv6Addr, tcp_len: u32) -> u16 {
+        let mut sum: u32 = 0;
+        for chunk in src.octets().chunks_exact(2) {
+            sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+        }
+        for chunk in dst.octets().chunks_exact(2) {
+            sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+        }
+        sum += tcp_len >> 16;
+        sum += tcp_len & 0xffff;
+        sum += 6;
+        while sum > 0xffff {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        sum as u16
+    }
+
+    #[test]
+    fn link_layer_from_arphrd_classifies_ethernet_cellular_rawip_and_tun() {
+        assert_eq!(link_layer_from_arphrd(ARPHRD_ETHER).unwrap(), LinkLayer::Ethernet);
+        assert_eq!(link_layer_from_arphrd(ARPHRD_LOOPBACK).unwrap(), LinkLayer::Ethernet);
+        assert_eq!(link_layer_from_arphrd(ARPHRD_NONE).unwrap(), LinkLayer::RawIp);
+        assert_eq!(link_layer_from_arphrd(ARPHRD_RAWIP).unwrap(), LinkLayer::RawIp);
+        assert_eq!(link_layer_from_arphrd(ARPHRD_TUNNEL).unwrap(), LinkLayer::RawIp);
+        assert_eq!(link_layer_from_arphrd(ARPHRD_TUNNEL6).unwrap(), LinkLayer::RawIp);
+        assert_eq!(link_layer_from_arphrd(ARPHRD_PPP).unwrap(), LinkLayer::RawIp);
+        assert!(link_layer_from_arphrd(9999).is_err());
+    }
+
+    #[test]
+    fn decode_vnet_packet_splits_ipv4_and_ipv6_gso_for_ethernet_and_raw_ip() {
+        use crate::socket::fake_tcp::packet::{TCP_FLAG_CWR, TCP_FLAG_FIN, TCP_FLAG_PSH};
+        use std::net::Ipv6Addr;
+
+        let link_addr: libc::sockaddr_ll = unsafe { mem::zeroed() };
+        for link_layer in [LinkLayer::Ethernet, LinkLayer::RawIp] {
+            for (src, dst, gso_type) in [
+                (
+                    SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 1234),
+                    SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 5678),
+                    VIRTIO_NET_HDR_GSO_TCPV4,
+                ),
+                (
+                    SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 1234),
+                    SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 5678),
+                    VIRTIO_NET_HDR_GSO_TCPV6,
+                ),
+            ] {
+                let payload = [vec![0x11; 1000], vec![0x22; 1000], vec![0x33; 37]].concat();
+                let seq = u32::MAX - 500;
+                let frame = build_tcp_packet(
+                    MacAddr::from_bytes(&[0x02, 0, 0, 0, 0, 1]),
+                    MacAddr::from_bytes(&[0x02, 0, 0, 0, 0, 2]),
+                    src,
+                    dst,
+                    seq,
+                    7,
+                    TCP_FLAG_ACK | TCP_FLAG_FIN | TCP_FLAG_PSH | TCP_FLAG_CWR,
+                    Some(&payload),
+                );
+                let wire = match link_layer {
+                    LinkLayer::Ethernet => frame.as_ref(),
+                    LinkLayer::RawIp => &frame[ETH_HDR_LEN..],
+                };
+                let mut vnet = vec![0u8; VNET_HDR_LEN + wire.len()];
+                vnet[0] = VIRTIO_NET_HDR_F_NEEDS_CSUM;
+                vnet[1] = gso_type;
+                vnet[4..6].copy_from_slice(&1000u16.to_ne_bytes());
+                vnet[VNET_HDR_LEN..].copy_from_slice(wire);
+
+                let mut emitted = Vec::new();
+                decode_vnet_packet(link_layer, &vnet, &link_addr, |seg| emitted.push(seg))
+                    .unwrap();
+                assert_eq!(emitted.len(), 3);
+                for (idx, (seg, expected_payload)) in emitted
+                    .iter()
+                    .zip([vec![0x11u8; 1000], vec![0x22u8; 1000], vec![0x33u8; 37]])
+                    .enumerate()
+                {
+                    let bytes = Bytes::copy_from_slice(seg);
+                    let (_, _, ip, tcp) = parse_ip_packet(&bytes).expect("valid segment");
+                    assert_eq!(tcp.payload(), expected_payload.as_slice());
+                    assert_eq!(
+                        tcp.seq_number().0 as u32,
+                        seq.wrapping_add((idx * 1000) as u32)
+                    );
+                    assert_eq!(tcp.cwr(), idx == 0);
+                    assert_eq!(tcp.fin(), idx == 2);
+                    assert_eq!(tcp.psh(), idx == 2);
+                    match ip {
+                        IPPacket::V4(v4) => {
+                            assert!(v4.verify_checksum());
+                            assert!(tcp.verify_checksum(
+                                &IpAddress::Ipv4(v4.src_addr()),
+                                &IpAddress::Ipv4(v4.dst_addr()),
+                            ));
+                        }
+                        IPPacket::V6(v6) => {
+                            assert!(tcp.verify_checksum(
+                                &IpAddress::Ipv6(v6.src_addr()),
+                                &IpAddress::Ipv6(v6.dst_addr()),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn decode_vnet_packet_completes_needs_csum_for_ethernet_and_raw_ip() {
+        use std::net::Ipv6Addr;
+
+        let link_addr: libc::sockaddr_ll = unsafe { mem::zeroed() };
+        let payload = b"odd-length-needs-csum-payload!";
+        for link_layer in [LinkLayer::Ethernet, LinkLayer::RawIp] {
+            for (src, dst, ip_hdr_len) in [
+                (
+                    SocketAddr::new(Ipv4Addr::new(192, 0, 2, 1).into(), 12345),
+                    SocketAddr::new(Ipv4Addr::new(198, 51, 100, 2).into(), 23456),
+                    IPV4_HEADER_LEN,
+                ),
+                (
+                    SocketAddr::new(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1).into(), 12345),
+                    SocketAddr::new(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2).into(), 23456),
+                    IPV6_HEADER_LEN,
+                ),
+            ] {
+                let mut frame = build_tcp_packet(
+                    MacAddr::from_bytes(&[0x02, 0, 0, 0, 0, 1]),
+                    MacAddr::from_bytes(&[0x02, 0, 0, 0, 0, 2]),
+                    src,
+                    dst,
+                    42,
+                    99,
+                    TCP_FLAG_ACK,
+                    Some(payload),
+                )
+                .to_vec();
+                let tcp_len = (TCP_HEADER_LEN + payload.len()) as u16;
+                let pseudo = match (src.ip(), dst.ip()) {
+                    (IpAddr::V4(s), IpAddr::V4(d)) => ipv4_tcp_pseudo_sum(s, d, tcp_len),
+                    (IpAddr::V6(s), IpAddr::V6(d)) => ipv6_tcp_pseudo_sum(s, d, u32::from(tcp_len)),
+                    _ => unreachable!(),
+                };
+                let csum_at_eth = ETH_HDR_LEN + ip_hdr_len + 16;
+                frame[csum_at_eth..csum_at_eth + 2].copy_from_slice(&pseudo.to_be_bytes());
+
+                let (wire, csum_start) = match link_layer {
+                    LinkLayer::Ethernet => (&frame[..], (ETH_HDR_LEN + ip_hdr_len) as u16),
+                    LinkLayer::RawIp => (&frame[ETH_HDR_LEN..], ip_hdr_len as u16),
+                };
+                let mut vnet = vec![0u8; VNET_HDR_LEN + wire.len()];
+                vnet[0] = VIRTIO_NET_HDR_F_NEEDS_CSUM;
+                vnet[1] = VIRTIO_NET_HDR_GSO_NONE;
+                vnet[6..8].copy_from_slice(&csum_start.to_ne_bytes());
+                vnet[8..10].copy_from_slice(&16u16.to_ne_bytes());
+                vnet[VNET_HDR_LEN..].copy_from_slice(wire);
+
+                let mut emitted = Vec::new();
+                decode_vnet_packet(link_layer, &vnet, &link_addr, |seg| emitted.push(seg))
+                    .unwrap();
+                assert_eq!(emitted.len(), 1);
+                let bytes = Bytes::copy_from_slice(&emitted[0]);
+                let (_, _, ip, tcp) = parse_ip_packet(&bytes).expect("valid packet");
+                assert_eq!(tcp.payload(), payload);
+                match ip {
+                    IPPacket::V4(v4) => {
+                        assert!(v4.verify_checksum());
+                        assert!(tcp.verify_checksum(
+                            &IpAddress::Ipv4(v4.src_addr()),
+                            &IpAddress::Ipv4(v4.dst_addr()),
+                        ));
+                    }
+                    IPPacket::V6(v6) => {
+                        assert!(tcp.verify_checksum(
+                            &IpAddress::Ipv6(v6.src_addr()),
+                            &IpAddress::Ipv6(v6.dst_addr()),
+                        ));
+                    }
+                }
+            }
+        }
     }
 }
