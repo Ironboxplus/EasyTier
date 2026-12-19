@@ -687,12 +687,16 @@ impl stack::Tun for LinuxBpfTun {
 mod tests {
     use super::*;
 
-    use crate::socket::fake_tcp::packet::{MacAddr, TCP_FLAG_SYN, build_tcp_packet};
+    use crate::socket::fake_tcp::packet::{
+        IPPacket, MacAddr, TCP_FLAG_ACK, TCP_FLAG_SYN, build_tcp_packet, parse_ip_packet,
+    };
     use crate::socket::fake_tcp::stack::Tun;
     use pnet_datalink as datalink;
     use rand::Rng;
     use serial_test::serial;
+    use smoltcp::wire::IpAddress;
     use std::env;
+    use std::net::Ipv4Addr;
     use std::process::Command;
     use tokio::time::{Duration, timeout};
 
@@ -1344,6 +1348,195 @@ mod tests {
             }
         }
 
+        Ok(())
+    }
+
+    fn ipv4_tcp_pseudo_sum(src: Ipv4Addr, dst: Ipv4Addr, tcp_len: u16) -> u16 {
+        let s = src.octets();
+        let d = dst.octets();
+        let mut sum = u32::from(u16::from_be_bytes([s[0], s[1]]))
+            + u32::from(u16::from_be_bytes([s[2], s[3]]))
+            + u32::from(u16::from_be_bytes([d[0], d[1]]))
+            + u32::from(u16::from_be_bytes([d[2], d[3]]))
+            + u32::from(6u16)
+            + u32::from(tcp_len);
+        while sum > 0xffff {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        sum as u16
+    }
+
+    fn send_loopback_vnet(
+        frame: &[u8],
+        flags: u8,
+        gso_type: u8,
+        gso_size: u16,
+    ) -> io::Result<()> {
+        let frame_protocol = u16::from_be_bytes([frame[12], frame[13]]);
+        let fd = unsafe {
+            libc::socket(
+                libc::AF_PACKET,
+                libc::SOCK_RAW,
+                frame_protocol.to_be() as i32,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        let enabled: i32 = 1;
+        if unsafe {
+            libc::setsockopt(
+                fd.as_raw_fd(),
+                SOL_PACKET,
+                15, // PACKET_VNET_HDR
+                &enabled as *const _ as *const libc::c_void,
+                mem::size_of_val(&enabled) as u32,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let mut data = vec![0u8; 10];
+        data[0] = flags;
+        data[1] = gso_type;
+        data[2..4].copy_from_slice(&54u16.to_ne_bytes());
+        data[4..6].copy_from_slice(&gso_size.to_ne_bytes());
+        data[6..8].copy_from_slice(&34u16.to_ne_bytes()); // ETH(14) + IPv4(20)
+        data[8..10].copy_from_slice(&16u16.to_ne_bytes()); // TCP checksum offset
+        data.extend_from_slice(frame);
+        let mut addr: libc::sockaddr_ll = unsafe { mem::zeroed() };
+        addr.sll_family = libc::AF_PACKET as u16;
+        addr.sll_protocol = frame_protocol.to_be();
+        addr.sll_ifindex = unsafe { libc::if_nametoindex(c"lo".as_ptr()) } as i32;
+        addr.sll_halen = 6;
+        let sent = unsafe {
+            libc::sendto(
+                fd.as_raw_fd(),
+                data.as_ptr() as *const libc::c_void,
+                data.len(),
+                0,
+                &addr as *const _ as *const libc::sockaddr,
+                mem::size_of_val(&addr) as u32,
+            )
+        };
+        if sent < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial(linux_bpf_cooked)]
+    async fn linux_bpf_tun_preserves_datagrams_in_a_kernel_gso_unit() -> io::Result<()> {
+        let test_name = "linux_bpf_tun_preserves_datagrams_in_a_kernel_gso_unit";
+        if !linux_bpf_integration_enabled(test_name) {
+            return Ok(());
+        }
+
+        let port = rand::thread_rng().gen_range(40000..59000);
+        let src = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port + 1);
+        let dst = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port);
+        let tun = LinuxBpfTun::new("lo", Some(src), dst)?;
+        let payload = [vec![0x11; 1455], vec![0x22; 1455]].concat();
+        let seq = u32::MAX - 1000;
+        let mut frame = build_tcp_packet(
+            MacAddr::from_bytes(&[0; 6]),
+            MacAddr::from_bytes(&[0; 6]),
+            src,
+            dst,
+            seq,
+            7,
+            TCP_FLAG_ACK,
+            Some(&payload),
+        )
+        .to_vec();
+        let tcp_len = (20 + payload.len()) as u16;
+        let pseudo = ipv4_tcp_pseudo_sum(Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST, tcp_len);
+        frame[14 + 20 + 16..14 + 20 + 18].copy_from_slice(&pseudo.to_be_bytes());
+
+        send_loopback_vnet(&frame, 1, 1, 1455)?;
+        for (index, expected) in [0x11u8, 0x22u8].into_iter().enumerate() {
+            let mut received = BytesMut::new();
+            let n = timeout(Duration::from_secs(2), tun.recv(&mut received))
+                .await
+                .expect("timed out waiting for split GSO segment")?;
+            assert_eq!(
+                n,
+                14 + 20 + 20 + 1455,
+                "a coalesced GSO skb must be split into individual FakeTCP datagrams"
+            );
+            let packet = received.freeze();
+            let (_, _, ip, tcp) = parse_ip_packet(&packet).expect("valid split TCP packet");
+            let IPPacket::V4(v4) = ip else {
+                panic!("expected IPv4");
+            };
+            assert!(v4.verify_checksum(), "split IPv4 header checksum must be valid");
+            assert!(
+                tcp.verify_checksum(
+                    &IpAddress::Ipv4(Ipv4Addr::LOCALHOST),
+                    &IpAddress::Ipv4(Ipv4Addr::LOCALHOST),
+                ),
+                "split TCP checksum must be valid"
+            );
+            assert_eq!(tcp.payload(), vec![expected; 1455].as_slice());
+            assert_eq!(
+                tcp.seq_number().0 as u32,
+                seq.wrapping_add(index as u32 * 1455)
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial(linux_bpf_cooked)]
+    async fn linux_bpf_tun_completes_needs_csum_partial_checksum() -> io::Result<()> {
+        let test_name = "linux_bpf_tun_completes_needs_csum_partial_checksum";
+        if !linux_bpf_integration_enabled(test_name) {
+            return Ok(());
+        }
+
+        let port = rand::thread_rng().gen_range(40000..59000);
+        let src = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port + 1);
+        let dst = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port);
+        let tun = LinuxBpfTun::new("lo", Some(src), dst)?;
+        let payload = b"checksum-partial-veth-test-payload";
+        let mut frame = build_tcp_packet(
+            MacAddr::from_bytes(&[0; 6]),
+            MacAddr::from_bytes(&[0; 6]),
+            src,
+            dst,
+            100,
+            200,
+            TCP_FLAG_ACK,
+            Some(payload),
+        )
+        .to_vec();
+        // Replace full TCP checksum with Linux CHECKSUM_PARTIAL (uninverted pseudo-header sum).
+        let tcp_len = (20 + payload.len()) as u16;
+        let pseudo = ipv4_tcp_pseudo_sum(Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST, tcp_len);
+        frame[14 + 20 + 16..14 + 20 + 18].copy_from_slice(&pseudo.to_be_bytes());
+
+        send_loopback_vnet(&frame, 1, 0, 0)?;
+        let mut received = BytesMut::new();
+        let n = timeout(Duration::from_secs(2), tun.recv(&mut received))
+            .await
+            .expect("timed out waiting for NEEDS_CSUM packet")?;
+        assert_eq!(n, frame.len());
+        let packet = received.freeze();
+        let (_, _, ip, tcp) = parse_ip_packet(&packet).expect("valid TCP packet");
+        let IPPacket::V4(v4) = ip else {
+            panic!("expected IPv4");
+        };
+        assert!(v4.verify_checksum());
+        assert!(
+            tcp.verify_checksum(
+                &IpAddress::Ipv4(Ipv4Addr::LOCALHOST),
+                &IpAddress::Ipv4(Ipv4Addr::LOCALHOST),
+            ),
+            "VIRTIO_NET_HDR_F_NEEDS_CSUM partial checksum must be completed before delivering to FakeTCP stack"
+        );
+        assert_eq!(tcp.payload(), payload);
         Ok(())
     }
 }
