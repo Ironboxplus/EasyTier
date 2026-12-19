@@ -490,13 +490,13 @@ mod tests {
 
         let factory = MpquicExternalFactory;
         let cfg = ListenerRuntimeConfig {
-            listeners: vec!["mpquic://0.0.0.0:11020".parse().unwrap()],
+            urls: vec!["mpquic://0.0.0.0:11020".parse().unwrap()],
             enable_ipv6: true,
             socket_context: SocketContext::default(),
         };
         let prepared = prepare_listener_plan::<(), ()>(
-            uuid::Uuid::new_v4(),
             Some(&cfg),
+            uuid::Uuid::new_v4(),
             None,
             Some(&factory),
         )

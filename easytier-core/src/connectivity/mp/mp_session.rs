@@ -9796,7 +9796,7 @@ mod tests {
             .register_standalone_session(42, standalone_handle, "engine-default", false)
             .await;
 
-        let snapshots = manager.runtime_snapshots().await;
+        let snapshots = manager.runtime_snapshots().await.unwrap();
         let standalone = snapshots
             .iter()
             .find(|s| s.peer_id == 42)
