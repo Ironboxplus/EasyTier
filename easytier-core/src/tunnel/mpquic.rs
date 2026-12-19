@@ -1711,7 +1711,7 @@ fn aggregate_stream_aqm(
 
 fn active_session_stream_aqm(
     path_specs: &[(SocketAddr, SocketAddr)],
-    standby_paths: &HashSet<(SocketAddr, SocketAddr)>,
+    standby_paths: &[(SocketAddr, SocketAddr)],
     path_registry: &RwLock<MpPathRegistry>,
 ) -> Option<(stream_queue::StreamAqm, Option<Arc<GovernedCarrier>>)> {
     let registry = path_registry.read().ok()?;
@@ -6190,7 +6190,7 @@ mod tests {
             mtu: usize,
         }
         #[async_trait::async_trait]
-        impl super::datagram_carrier::DatagramCarrier for DummyMtuCarrier {
+        impl crate::tunnel::datagram_carrier::DatagramCarrier for DummyMtuCarrier {
             fn local_addr(&self) -> SocketAddr {
                 self.addr
             }
