@@ -2010,7 +2010,7 @@ mod tests {
         let sp = MpPathSpec::new(
             carrier,
             remote,
-            ResourceGroupId::local_endpoint(local),
+            ResourceGroupId::new("test-local"),
             ResourceGroupId::remote_endpoint(remote),
             CarrierKind::UdpPunch,
         );

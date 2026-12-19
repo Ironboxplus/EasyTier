@@ -957,12 +957,12 @@ where
         }
         #[cfg(feature = "mpquic")]
         if is_mpquic {
-            let peer_manager = data.peer_manager.upgrade();
-            let peer_ctx = peer_manager
-                .as_ref()
-                .map(|pm| pm.get_peer_context().as_ref());
+            let peer_ctx = data
+                .peer_manager
+                .upgrade()
+                .map(|pm| pm.get_peer_context());
             return connect_mpquic_tunnel(
-                peer_ctx,
+                peer_ctx.as_deref(),
                 &endpoint.url,
                 ip_version,
                 &data.options.udp_bind.context,
