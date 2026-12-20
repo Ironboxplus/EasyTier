@@ -2339,10 +2339,18 @@ impl MpSessionManager {
         drop(running);
         let Some(established) = result else {
             // The preferred session is in the slot: this carrier joins it.
-            return match Self::session_handle(&slot).await {
+            return match Self::session_handle(&peer_slot).await {
                 Some(handle) => {
-                    self.add_path_to_session(peer_id, &slot, handle, &candidate_slot, &key, path, remote, nic_scope)
-                        .await
+                    self.add_path_to_session(
+                        peer_id,
+                        &peer_slot,
+                        handle,
+                        &key,
+                        path,
+                        remote,
+                        nic_scope,
+                    )
+                    .await
                 }
                 None => Err(TunnelError::InternalError(
                     "MP handshake dropped for a session that is gone".into(),
@@ -3491,7 +3499,7 @@ impl MpSessionManager {
         let now = Instant::now();
         let mut removed_count = 0;
 
-        for (_peer_id, peer_slot) in slots {
+        for (peer_id, peer_slot) in slots {
             let removed = peer_slot
                 .candidates
                 .lock()
@@ -4114,7 +4122,7 @@ impl MpSessionManager {
         }
 
         let targets = {
-            let candidates = candidate_slot.lock().await;
+            let candidates = peer_slot.candidates.lock().await;
             let mut targets = build_path_targets(
                 &candidates,
                 &selected,
@@ -4129,7 +4137,7 @@ impl MpSessionManager {
         handle.set_path_targets(targets.clone()).await?;
 
         {
-            let mut candidates = candidate_slot.lock().await;
+            let mut candidates = peer_slot.candidates.lock().await;
             let keys = candidates.iter().map(|(key, _)| *key).collect::<Vec<_>>();
             for key in keys {
                 if candidates
