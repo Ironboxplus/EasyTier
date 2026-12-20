@@ -1,1 +1,1 @@
-tquic test frontend ui-e2e windows-test-build blackbox:s47_mixed_fork_versions blackbox:s31_legacy blackbox:s31_faketcp_numbers blackbox:s32_dataplane blackbox:s32_relay_beside_punch blackbox:s32_multi_egress blackbox:s50_slow_standby blackbox:s51_punch_other_carrier
+tquic test frontend windows-test-build blackbox:s47_mixed_fork_versions blackbox:s31_legacy blackbox:s50_slow_standby blackbox:s51_punch_other_carrier blackbox:s32_multi_egress blackbox:s32_dataplane

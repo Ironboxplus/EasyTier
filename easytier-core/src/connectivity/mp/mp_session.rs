@@ -227,7 +227,13 @@ struct Session {
     is_server: bool,
 }
 
-type SessionSlot = Arc<Mutex<Option<Session>>>;
+#[derive(Default)]
+struct PeerSlot {
+    session: Mutex<Option<Session>>,
+    candidates: Mutex<MpCandidateTable>,
+}
+
+type PeerEntry = Arc<PeerSlot>;
 
 /// One peer's session establishments in flight. A handshake can take the whole
 /// `establishment_timeout`, so none of this runs under the session slot,
@@ -367,8 +373,11 @@ pub(crate) struct ManualPathOffer {
 }
 
 pub(crate) struct MpSessionManager {
-    sessions: DashMap<PeerId, SessionSlot>,
-    candidates: DashMap<PeerId, Arc<Mutex<MpCandidateTable>>>,
+    /// Unified per-peer ownership boundary: a peer's session and candidate
+    /// table always live in the same `Arc<PeerSlot>` so insertion, session
+    /// replacement, reaping, and `forget_peer` can never leave an orphan
+    /// session without candidates or overwrite a newer session's candidates.
+    peers: DashMap<PeerId, PeerEntry>,
     optimization_snapshots: DashMap<PeerId, MpOptimizationSnapshot>,
     /// EasyTier ping loss of each relay first hop's connection, refreshed by
     /// the peer manager before every control tick (`set_first_hop_loss`). A
@@ -1450,11 +1459,22 @@ impl MpSessionManager {
         changed
     }
 
+    fn peer_entry(&self, peer_id: PeerId) -> PeerEntry {
+        self.peers
+            .entry(peer_id)
+            .or_insert_with(|| Arc::new(PeerSlot::default()))
+            .clone()
+    }
+
+    fn get_peer_entry(&self, peer_id: PeerId) -> Option<PeerEntry> {
+        self.peers.get(&peer_id).map(|entry| entry.clone())
+    }
+
     async fn apply_path_events(&self, peer_id: PeerId, events: Vec<MpPathEvent>) -> bool {
-        let Some(candidate_slot) = self.candidates.get(&peer_id).map(|entry| entry.clone()) else {
+        let Some(peer_slot) = self.get_peer_entry(peer_id) else {
             return false;
         };
-        let mut candidates = candidate_slot.lock().await;
+        let mut candidates = peer_slot.candidates.lock().await;
         self.apply_path_events_locked(peer_id, &mut candidates, events)
     }
 
@@ -1468,8 +1488,7 @@ impl MpSessionManager {
     ) -> Self {
         let data_plane_hint = enabled_data_plane_policy(&config);
         Self {
-            sessions: DashMap::new(),
-            candidates: DashMap::new(),
+            peers: DashMap::new(),
             optimization_snapshots: DashMap::new(),
             first_hop_loss: std::sync::RwLock::new(HashMap::new()),
             pending_path_opens: Arc::new(DashMap::new()),
@@ -1556,13 +1575,13 @@ impl MpSessionManager {
     async fn push_data_plane_state(&self, config: &MpConfig) {
         let policy = Arc::new(DataPlanePolicy::from_mp_config(config));
         let handles = self
-            .sessions
+            .peers
             .iter()
             .map(|entry| (*entry.key(), entry.value().clone()))
             .collect::<Vec<_>>();
         let mut live = HashSet::new();
-        for (peer_id, slot) in handles {
-            let Ok(session) = slot.try_lock() else {
+        for (peer_id, peer_slot) in handles {
+            let Ok(session) = peer_slot.session.try_lock() else {
                 continue;
             };
             let Some(handle) = session.as_ref().map(|session| session.handle.clone()) else {
@@ -1674,25 +1693,16 @@ impl MpSessionManager {
             return false;
         }
         let config = self.config.read().await.clone();
-        let slot = self
-            .sessions
-            .entry(peer_id)
-            .or_insert_with(|| Arc::new(Mutex::new(None)))
-            .clone();
-        let mut session = slot.lock().await;
+        let peer_slot = self.peer_entry(peer_id);
+        let mut session = peer_slot.session.lock().await;
         if session
             .as_ref()
             .is_some_and(|current| !current.handle.is_closed())
         {
             return false;
         }
-        let candidate_slot = self
-            .candidates
-            .entry(peer_id)
-            .or_insert_with(|| Arc::new(Mutex::new(MpCandidateTable::default())))
-            .clone();
         {
-            let mut candidates = candidate_slot.lock().await;
+            let mut candidates = peer_slot.candidates.lock().await;
             for path in &paths {
                 let carrier: Arc<dyn crate::tunnel::mpquic::MpDatagramPath> =
                     Arc::new(AdoptedPath {
@@ -1778,14 +1788,14 @@ impl MpSessionManager {
             return Ok(());
         }
         let runtime = Self::quic_config(&config)?;
-        let session_slots = self
-            .sessions
+        let peer_slots = self
+            .peers
             .iter()
-            .map(|session| session.value().clone())
+            .map(|entry| entry.value().clone())
             .collect::<Vec<_>>();
-        for slot in session_slots {
+        for peer_slot in peer_slots {
             let handle = {
-                let session = slot.lock().await;
+                let session = peer_slot.session.lock().await;
                 session.as_ref().map(|session| session.handle.clone())
             };
             if let Some(handle) = handle {
@@ -1870,25 +1880,26 @@ impl MpSessionManager {
     /// runs.  Stop every TQUIC session and clear all derived state atomically
     /// from the manager's point of view.
     async fn clear_disabled_runtime_state(&self) {
-        let session_slots = self
-            .sessions
+        let peer_slots = self
+            .peers
             .iter()
             .map(|entry| entry.value().clone())
             .collect::<Vec<_>>();
-        for slot in session_slots {
+        for peer_slot in peer_slots {
             let handle = {
-                let session = slot.lock().await;
-                session.as_ref().map(|session| session.handle.clone())
+                let mut session = peer_slot.session.lock().await;
+                session.take().map(|session| session.handle)
             };
             if let Some(handle) = handle {
                 handle.shutdown();
             }
         }
 
-        self.sessions.clear();
+        self.peers.clear();
+        self.primary_keys.clear();
+        self.empty_since.clear();
         self.session_fingerprints.clear();
         self.faketcp_upgrades.clear();
-        self.candidates.clear();
         self.optimization_snapshots.clear();
         self.manual_paths.clear();
         // Only MP's own per-path sample bookkeeping and its re-keyed
@@ -1906,13 +1917,14 @@ impl MpSessionManager {
         config: &MpConfig,
     ) -> Result<usize, TunnelError> {
         let slots = self
-            .candidates
+            .peers
             .iter()
             .map(|entry| (*entry.key(), entry.value().clone()))
             .collect::<Vec<_>>();
         let mut retired = 0;
-        for (peer_id, slot) in slots {
-            let keys = slot
+        for (peer_id, peer_slot) in slots {
+            let keys = peer_slot
+                .candidates
                 .lock()
                 .await
                 .iter()
@@ -1931,13 +1943,13 @@ impl MpSessionManager {
 
     async fn reapply_resource_group_overrides(&self, config: &MpConfig) -> usize {
         let slots = self
-            .candidates
+            .peers
             .iter()
             .map(|entry| entry.value().clone())
             .collect::<Vec<_>>();
         let mut reclassified = 0;
-        for slot in slots {
-            let mut candidates = slot.lock().await;
+        for peer_slot in slots {
+            let mut candidates = peer_slot.candidates.lock().await;
             for (_, candidate) in candidates.iter_mut() {
                 let previous = (
                     candidate.spec.local_resource.clone(),
@@ -1979,8 +1991,8 @@ impl MpSessionManager {
         {
             return removal;
         }
-        if let Some(candidate_slot) = self.candidates.get(&peer_id).map(|entry| entry.clone()) {
-            candidate_slot.lock().await.mark_dead(key);
+        if let Some(peer_slot) = self.get_peer_entry(peer_id) {
+            peer_slot.candidates.lock().await.mark_dead(key);
         }
         removal
     }
@@ -2011,11 +2023,11 @@ impl MpSessionManager {
         peer_id: PeerId,
         key: &crate::tunnel::mpquic::PathKey,
     ) -> Result<(), TunnelError> {
-        let Some(session_slot) = self.sessions.get(&peer_id).map(|entry| entry.clone()) else {
+        let Some(peer_slot) = self.get_peer_entry(peer_id) else {
             return Ok(());
         };
         let handle = {
-            let session = session_slot.lock().await;
+            let session = peer_slot.session.lock().await;
             session.as_ref().map(|session| session.handle.clone())
         };
         if let Some(handle) = handle {
@@ -2025,7 +2037,7 @@ impl MpSessionManager {
                 // owned are already gone, so path retirement is complete even
                 // though the remove-path acknowledgement cannot be delivered.
                 if handle.is_closed() {
-                    let mut session = session_slot.lock().await;
+                    let mut session = peer_slot.session.lock().await;
                     if session
                         .as_ref()
                         .is_some_and(|session| session.handle.is_closed())
@@ -2229,13 +2241,9 @@ impl MpSessionManager {
         let config = self.config.read().await.clone();
         Self::apply_resource_group_overrides(&mut spec, &config);
         let key = spec.key;
-        let candidate_slot = self
-            .candidates
-            .entry(peer_id)
-            .or_insert_with(|| Arc::new(Mutex::new(MpCandidateTable::default())))
-            .clone();
+        let peer_slot = self.peer_entry(peer_id);
         {
-            let mut candidates = candidate_slot.lock().await;
+            let mut candidates = peer_slot.candidates.lock().await;
             let was_dead = candidates
                 .get(&key)
                 .is_some_and(|candidate| candidate.state == PathLifecycleState::Dead);
@@ -2253,22 +2261,18 @@ impl MpSessionManager {
         let path = spec
             .carrier
             .ok_or_else(|| TunnelError::InternalError("MP path spec missing carrier".into()))?;
-        let slot = self
-            .sessions
-            .entry(peer_id)
-            .or_insert_with(|| Arc::new(Mutex::new(None)))
-            .clone();
         // An offer arriving restarts the empty slot's grace period.
         self.empty_since.remove(&peer_id);
         let preferred = self.direction_preferred(peer_id, is_server);
-        let (live_session, cleared_closed) = self.live_session_direction(peer_id, &slot).await;
+        let (live_session, cleared_closed) =
+            self.live_session_direction(peer_id, &peer_slot).await;
         if let Some((handle, current_is_server)) = live_session {
             // Only the preferred direction replaces a live session of the other
             // one, and only by finishing its own handshake (below).
             if !preferred || self.direction_preferred(peer_id, current_is_server) {
                 let target_session_id = handle.session_id();
                 let already_tracked_on_session = {
-                    let mut candidates = candidate_slot.lock().await;
+                    let mut candidates = peer_slot.candidates.lock().await;
                     let tracked = candidates.get(&key).is_some_and(|candidate| {
                         candidate.state != PathLifecycleState::Dead
                             && candidate.session_id == target_session_id
@@ -2291,9 +2295,8 @@ impl MpSessionManager {
                 return self
                     .add_path_to_session(
                         peer_id,
-                        &slot,
+                        &peer_slot,
                         handle,
-                        &candidate_slot,
                         &key,
                         path,
                         remote,
@@ -2304,7 +2307,7 @@ impl MpSessionManager {
         } else if cleared_closed {
             // The candidate was tracked under a session that has since closed;
             // reset it into validation for the fresh session handshake below.
-            let mut candidates = candidate_slot.lock().await;
+            let mut candidates = peer_slot.candidates.lock().await;
             candidates.begin_validation(&key);
             candidates.set_session_id(&key, 0);
         }
@@ -2353,34 +2356,25 @@ impl MpSessionManager {
         let (tunnel, handle) = match established {
             Ok(session) => session,
             Err(error) => {
-                if Self::session_handle(&slot).await.is_none() {
-                    candidate_slot.lock().await.record_validation(&key, false);
+                if Self::session_handle(&peer_slot).await.is_none() {
+                    peer_slot.candidates.lock().await.record_validation(&key, false);
                 }
                 return Err(error);
             }
         };
 
-        let mut session = slot.lock().await;
+        let mut session = peer_slot.session.lock().await;
         let still_tracked = self
-            .sessions
+            .peers
             .get(&peer_id)
-            .is_some_and(|current| Arc::ptr_eq(current.value(), &slot));
+            .is_some_and(|current| Arc::ptr_eq(current.value(), &peer_slot));
         if !still_tracked {
             drop(session);
             handle.shutdown();
-            candidate_slot.lock().await.record_validation(&key, false);
+            peer_slot.candidates.lock().await.record_validation(&key, false);
             return Err(TunnelError::InternalError(
                 "MP peer was removed while its session was being established".into(),
             ));
-        }
-        // Guarantee the live session always has its matching candidate table
-        // registered so an orphan session without candidates is impossible.
-        let candidates_attached = self
-            .candidates
-            .get(&peer_id)
-            .is_some_and(|current| Arc::ptr_eq(current.value(), &candidate_slot));
-        if !candidates_attached {
-            self.candidates.insert(peer_id, candidate_slot.clone());
         }
         if let Some(current) = session.as_ref().filter(|c| !c.handle.is_closed()) {
             if !preferred || self.direction_preferred(peer_id, current.is_server) {
@@ -2388,24 +2382,33 @@ impl MpSessionManager {
                 let winner = current.handle.clone();
                 let winner_id = winner.session_id();
                 {
-                    let mut candidates = candidate_slot.lock().await;
+                    let mut candidates = peer_slot.candidates.lock().await;
                     candidates.begin_validation(&key);
                     candidates.set_session_id(&key, winner_id);
                 }
                 drop(session);
                 handle.shutdown();
-                return self.add_path_to_session(peer_id, &slot, winner, &candidate_slot, &key, path, remote, nic_scope)
+                return self
+                    .add_path_to_session(
+                        peer_id,
+                        &peer_slot,
+                        winner,
+                        &key,
+                        path,
+                        remote,
+                        nic_scope,
+                    )
                     .await;
             }
             // The preferred direction replaces the other one, on both ends.
             current.handle.shutdown();
             if let Some((_, old_key)) = self.primary_keys.remove(&peer_id) {
-                candidate_slot.lock().await.record_validation(&old_key, false);
+                peer_slot.candidates.lock().await.record_validation(&old_key, false);
             }
         }
         let new_session_id = handle.session_id();
         {
-            let mut candidates = candidate_slot.lock().await;
+            let mut candidates = peer_slot.candidates.lock().await;
             let demoted = candidates.demote_stale_established_for_session(
                 new_session_id,
                 Some(&key),
@@ -2454,9 +2457,9 @@ impl MpSessionManager {
     async fn live_session_direction(
         &self,
         peer_id: PeerId,
-        slot: &SessionSlot,
+        peer_slot: &PeerEntry,
     ) -> (Option<(MpSessionHandle, bool)>, bool) {
-        let mut session = slot.lock().await;
+        let mut session = peer_slot.session.lock().await;
         if session
             .as_ref()
             .is_some_and(|current| current.handle.is_closed())
@@ -2464,12 +2467,11 @@ impl MpSessionManager {
             *session = None;
             self.primary_keys.remove(&peer_id);
             self.session_fingerprints.remove(&peer_id);
-            if let Some(candidate_slot) = self.candidates.get(&peer_id).map(|e| e.clone()) {
-                candidate_slot
-                    .lock()
-                    .await
-                    .demote_stale_established_for_session(0, None, Instant::now());
-            }
+            peer_slot
+                .candidates
+                .lock()
+                .await
+                .demote_stale_established_for_session(0, None, Instant::now());
             return (None, true);
         }
         (
@@ -2480,8 +2482,10 @@ impl MpSessionManager {
         )
     }
 
-    async fn session_handle(slot: &SessionSlot) -> Option<MpSessionHandle> {
-        slot.lock()
+    async fn session_handle(peer_slot: &PeerEntry) -> Option<MpSessionHandle> {
+        peer_slot
+            .session
+            .lock()
             .await
             .as_ref()
             .filter(|session| !session.handle.is_closed())
@@ -2498,9 +2502,8 @@ impl MpSessionManager {
     async fn add_path_to_session(
         &self,
         peer_id: PeerId,
-        slot: &SessionSlot,
+        peer_slot: &PeerEntry,
         handle: MpSessionHandle,
-        candidate_slot: &Arc<Mutex<MpCandidateTable>>,
         key: &PathKey,
         path: Arc<dyn crate::tunnel::mpquic::MpDatagramPath>,
         remote: std::net::SocketAddr,
@@ -2513,7 +2516,7 @@ impl MpSessionManager {
             if is_no_free_path_slot(&error) && !handle.is_closed() {
                 if queue_refused_open(&self.pending_path_opens, (peer_id, *key)) {
                     let pending = self.pending_path_opens.clone();
-                    let candidate_slot = candidate_slot.clone();
+                    let peer_slot = peer_slot.clone();
                     let key = *key;
                     tokio::spawn(retry_refused_open(
                         pending,
@@ -2521,13 +2524,14 @@ impl MpSessionManager {
                         OPEN_PATH_RETRY_DELAY,
                         move || {
                             let handle = handle.clone();
-                            let candidate_slot = candidate_slot.clone();
+                            let peer_slot = peer_slot.clone();
                             let path = path.clone();
                             let nic_scope = nic_scope.clone();
                             async move {
                                 // The candidate was given up on meanwhile
                                 // (validation timeout, retired): nothing to open.
-                                let wanted = candidate_slot
+                                let wanted = peer_slot
+                                    .candidates
                                     .lock()
                                     .await
                                     .get(&key)
@@ -2544,7 +2548,11 @@ impl MpSessionManager {
                                     }
                                     Err(error) => {
                                         tracing::debug!(?error, ?key, "queued MP path open failed");
-                                        candidate_slot.lock().await.record_validation(&key, false);
+                                        peer_slot
+                                            .candidates
+                                            .lock()
+                                            .await
+                                            .record_validation(&key, false);
                                         OpenAttempt::GiveUp
                                     }
                                 }
@@ -2558,7 +2566,7 @@ impl MpSessionManager {
             // next punched carrier create a fresh session instead of
             // pinning this peer to a stale handle forever.
             if handle.is_closed() {
-                let mut session = slot.lock().await;
+                let mut session = peer_slot.session.lock().await;
                 if session
                     .as_ref()
                     .is_some_and(|current| current.handle.same_session(&handle))
@@ -2566,14 +2574,15 @@ impl MpSessionManager {
                     *session = None;
                     self.primary_keys.remove(&peer_id);
                     self.session_fingerprints.remove(&peer_id);
-                    candidate_slot
+                    peer_slot
+                        .candidates
                         .lock()
                         .await
                         .demote_stale_established_for_session(0, None, Instant::now());
                 }
             }
             {
-                let mut candidates = candidate_slot.lock().await;
+                let mut candidates = peer_slot.candidates.lock().await;
                 candidates.record_validation(key, false);
                 candidates.set_session_id(key, 0);
             }
@@ -2607,22 +2616,21 @@ impl MpSessionManager {
     /// `PeerManager::add_*_tunnel` again; it cannot return `PathAdded` against
     /// a session that EasyTier has already declared dead.
     pub(crate) async fn forget_peer(&self, peer_id: PeerId) -> bool {
-        let session_slot = self.sessions.remove(&peer_id).map(|(_, slot)| slot);
+        let peer_slot = self.peers.remove(&peer_id).map(|(_, slot)| slot);
+        self.primary_keys.remove(&peer_id);
         self.session_fingerprints.remove(&peer_id);
         self.empty_since.remove(&peer_id);
-        if let Some(session_slot) = session_slot.as_ref() {
-            let session = session_slot.lock().await;
-            if let Some(session) = session.as_ref() {
-                session.handle.shutdown();
-            }
-        }
-
         self.pending_path_opens.retain(|(id, _), _| *id != peer_id);
-        let had_state = session_slot.is_some()
-            | self.candidates.remove(&peer_id).is_some()
-            | self.optimization_snapshots.remove(&peer_id).is_some();
+        let had_state =
+            peer_slot.is_some() | self.optimization_snapshots.remove(&peer_id).is_some();
         self.manual_paths
             .retain(|_, tracked| tracked.peer_id != peer_id);
+        if let Some(peer_slot) = peer_slot.as_ref() {
+            let mut session = peer_slot.session.lock().await;
+            if let Some(current) = session.take() {
+                current.handle.shutdown();
+            }
+        }
 
         if had_state {
             tracing::info!(
@@ -2639,8 +2647,7 @@ impl MpSessionManager {
     /// recreate only the still-live peers.
     pub(crate) async fn forget_all_peers(&self) -> usize {
         let mut peer_ids = HashSet::new();
-        peer_ids.extend(self.sessions.iter().map(|entry| *entry.key()));
-        peer_ids.extend(self.candidates.iter().map(|entry| *entry.key()));
+        peer_ids.extend(self.peers.iter().map(|entry| *entry.key()));
         peer_ids.extend(self.optimization_snapshots.iter().map(|entry| *entry.key()));
         peer_ids.extend(self.manual_paths.iter().map(|entry| entry.value().peer_id));
 
@@ -2654,13 +2661,13 @@ impl MpSessionManager {
     /// Peers with a live session, each with whether this end is its server.
     pub(crate) async fn active_sessions(&self) -> Vec<(PeerId, bool)> {
         let slots = self
-            .sessions
+            .peers
             .iter()
             .map(|entry| (*entry.key(), entry.value().clone()))
             .collect::<Vec<_>>();
         let mut peers = Vec::with_capacity(slots.len());
-        for (peer_id, slot) in slots {
-            let session = slot.lock().await;
+        for (peer_id, peer_slot) in slots {
+            let session = peer_slot.session.lock().await;
             if let Some(session) = session
                 .as_ref()
                 .filter(|session| !session.handle.is_closed())
@@ -2683,9 +2690,10 @@ impl MpSessionManager {
         local_addr: std::net::SocketAddr,
         remote_addr: std::net::SocketAddr,
     ) -> Result<bool, TunnelError> {
-        let slot = self.candidates.get(&peer_id).map(|entry| entry.clone());
-        let keys = match slot {
-            Some(slot) => slot
+        let peer_slot = self.get_peer_entry(peer_id);
+        let keys = match peer_slot {
+            Some(peer_slot) => peer_slot
+                .candidates
                 .lock()
                 .await
                 .iter()
@@ -2720,14 +2728,12 @@ impl MpSessionManager {
     /// A session whose driver refuses every `remove_path` as the last open path.
     #[cfg(test)]
     pub(crate) fn insert_refusing_session_for_test(&self, peer_id: PeerId) {
-        self.sessions.insert(
-            peer_id,
-            Arc::new(Mutex::new(Some(Session {
-                handle: MpSessionHandle::refusing_remove_path_for_test(),
-                congestion_control: CongestionControlProfile::EngineDefault,
-                is_server: false,
-            }))),
-        );
+        let entry = self.peer_entry(peer_id);
+        *entry.session.try_lock().expect("test session unlocked") = Some(Session {
+            handle: MpSessionHandle::refusing_remove_path_for_test(),
+            congestion_control: CongestionControlProfile::EngineDefault,
+            is_server: false,
+        });
     }
 
     pub(crate) async fn retire_paths_for_egress_change(
@@ -2736,13 +2742,14 @@ impl MpSessionManager {
         current_generation: Option<u64>,
     ) -> Result<usize, TunnelError> {
         let slots = self
-            .candidates
+            .peers
             .iter()
             .map(|entry| (*entry.key(), entry.value().clone()))
             .collect::<Vec<_>>();
         let mut retired = 0;
-        for (peer_id, slot) in slots {
-            let keys = slot
+        for (peer_id, peer_slot) in slots {
+            let keys = peer_slot
+                .candidates
                 .lock()
                 .await
                 .iter()
@@ -2768,7 +2775,7 @@ impl MpSessionManager {
     /// the rest.
     ///
     /// Only the lower peer id of the pair decides (the same end whose session
-    /// direction wins, see `SessionSlot`): each end measures sRTT itself, so
+    /// direction wins, see `PeerSlot`): each end measures sRTT itself, so
     /// deciding on both ends can retire a different one of the pair on each
     /// and leave the session without a path both ends still use. The other end
     /// sees the retired path go silent and drops it (`black_hole_paths`).
@@ -2777,14 +2784,14 @@ impl MpSessionManager {
         path_policies: &[MpPathPolicy],
     ) -> Result<usize, TunnelError> {
         let slots = self
-            .candidates
+            .peers
             .iter()
             .map(|entry| (*entry.key(), entry.value().clone()))
             .filter(|(peer_id, _)| self.local_peer_id == 0 || self.local_peer_id < *peer_id)
             .collect::<Vec<_>>();
         let mut retired = 0;
-        for (peer_id, slot) in slots {
-            let keys = duplicate_wan_paths(&*slot.lock().await, path_policies);
+        for (peer_id, peer_slot) in slots {
+            let keys = duplicate_wan_paths(&*peer_slot.candidates.lock().await, path_policies);
             for key in keys {
                 tracing::info!(peer_id, ?key, "retiring punched path duplicating a WAN");
                 retired += usize::from(self.retire_path_unless_last(peer_id, &key).await?);
@@ -2869,13 +2876,13 @@ impl MpSessionManager {
                 .collect::<HashSet<_>>()
         };
         let bindings = self
-            .candidates
+            .peers
             .iter()
             .map(|entry| entry.value().clone())
             .collect::<Vec<_>>();
         let mut observed = HashSet::new();
-        for slot in bindings {
-            let candidates = slot.lock().await;
+        for peer_slot in bindings {
+            let candidates = peer_slot.candidates.lock().await;
             observed.extend(candidates.iter().filter_map(|(_, candidate)| {
                 (candidate.state != PathLifecycleState::Dead)
                     .then(|| candidate.spec.egress_binding.as_ref())
@@ -2912,13 +2919,14 @@ impl MpSessionManager {
         vanished: &HashSet<String>,
     ) -> Result<usize, TunnelError> {
         let slots = self
-            .candidates
+            .peers
             .iter()
             .map(|entry| (*entry.key(), entry.value().clone()))
             .collect::<Vec<_>>();
         let mut retired = 0;
-        for (peer_id, slot) in slots {
-            let keys = slot
+        for (peer_id, peer_slot) in slots {
+            let keys = peer_slot
+                .candidates
                 .lock()
                 .await
                 .iter()
@@ -2952,10 +2960,15 @@ impl MpSessionManager {
             // paths all left with the NIC would linger: close it, and
             // EasyTier fails over to its other connections right away. Unlike
             // a first hop that reconnects, nothing brings this NIC back.
-            let any_live = slot.lock().await.iter().any(|(key, candidate)| {
-                candidate.state != PathLifecycleState::Dead && !kept.contains(key)
-            });
-            if !any_live && self.sessions.contains_key(&peer_id) {
+            let any_live = peer_slot
+                .candidates
+                .lock()
+                .await
+                .iter()
+                .any(|(key, candidate)| {
+                    candidate.state != PathLifecycleState::Dead && !kept.contains(key)
+                });
+            if !any_live && self.peers.contains_key(&peer_id) {
                 tracing::info!(peer_id, "closing MP session: every path left with its NIC");
                 self.forget_peer(peer_id).await;
             }
@@ -2966,12 +2979,10 @@ impl MpSessionManager {
     /// `peer_id`'s established session: its handle, and whether its CC is
     /// rate-driven.
     async fn ready_session(&self, peer_id: PeerId) -> Result<(MpSessionHandle, bool), TunnelError> {
-        let session_slot = self
-            .sessions
-            .get(&peer_id)
-            .map(|entry| entry.clone())
+        let peer_slot = self
+            .get_peer_entry(peer_id)
             .ok_or_else(|| TunnelError::InternalError("mpquic session not found".into()))?;
-        let session = session_slot.lock().await;
+        let session = peer_slot.session.lock().await;
         let ready = session.as_ref().map(|session| {
             (
                 session.handle.clone(),
@@ -2985,13 +2996,11 @@ impl MpSessionManager {
         &self,
         peer_id: PeerId,
     ) -> Result<Vec<MpPathTelemetry>, TunnelError> {
-        let session_slot = self
-            .sessions
-            .get(&peer_id)
-            .map(|entry| entry.clone())
+        let peer_slot = self
+            .get_peer_entry(peer_id)
             .ok_or_else(|| TunnelError::InternalError("mpquic session not found".into()))?;
         let handle = {
-            let session = session_slot.lock().await;
+            let session = peer_slot.session.lock().await;
             session
                 .as_ref()
                 .map(|session| session.handle.clone())
@@ -3001,27 +3010,28 @@ impl MpSessionManager {
         let snapshot = handle.path_telemetry_and_events().await?;
         let params = self.selection_params().await;
 
-        // Verify under the session slot lock (canonical order: slot -> candidate_slot)
-        // that `handle` is still the peer's live session before writing back any
+        // Verify under the session slot lock (canonical order: session -> candidates)
+        // BOTH that `peer_slot` is still the manager's current live entry for `peer_id`
+        // AND that `handle` is still that slot's live session before writing back any
         // Down events, telemetry updates, or missing-path demotions.
-        let session_guard = session_slot.lock().await;
-        let still_same_session = session_guard
-            .as_ref()
-            .is_some_and(|current| current.handle.session_id() == sampled_session_id);
+        let session_guard = peer_slot.session.lock().await;
+        let still_current_slot = self
+            .peers
+            .get(&peer_id)
+            .is_some_and(|current| Arc::ptr_eq(current.value(), &peer_slot));
+        let still_same_session = still_current_slot
+            && session_guard
+                .as_ref()
+                .is_some_and(|current| current.handle.session_id() == sampled_session_id);
         if !still_same_session {
             tracing::debug!(
                 peer_id,
                 sampled_session_id,
-                "discarded stale MP telemetry/events snapshot from replaced or closed session"
+                "discarded stale MP telemetry/events snapshot from forgotten, replaced, or closed session"
             );
             return Ok(Vec::new());
         }
-        let candidate_slot = self
-            .candidates
-            .get(&peer_id)
-            .map(|entry| entry.clone())
-            .ok_or_else(|| TunnelError::InternalError("mpquic candidates not found".into()))?;
-        let mut candidates = candidate_slot.lock().await;
+        let mut candidates = peer_slot.candidates.lock().await;
         self.apply_path_events_locked(peer_id, &mut candidates, snapshot.events);
         let mut seen_keys = HashSet::with_capacity(snapshot.paths.len());
 
@@ -3091,10 +3101,10 @@ impl MpSessionManager {
         &self,
         rtt_max_age_micros: u64,
     ) -> Result<Vec<ResourceCapacity>, TunnelError> {
-        let session_slots = self
-            .sessions
+        let peer_slots = self
+            .peers
             .iter()
-            .map(|session| (*session.key(), session.value().clone()))
+            .map(|entry| (*entry.key(), entry.value().clone()))
             .collect::<Vec<_>>();
         // The user's declared Brutal rate is a capacity statement for every
         // egress a Brutal session sends on (see `raise_autorate_start`).
@@ -3104,8 +3114,8 @@ impl MpSessionManager {
         };
         let reflector_mark = *self.reflector_socket_mark.lock().unwrap();
         let mut samples = Vec::new();
-        for (peer_id, slot) in session_slots {
-            let rate_driven = match slot.try_lock() {
+        for (peer_id, peer_slot) in peer_slots {
+            let rate_driven = match peer_slot.session.try_lock() {
                 Ok(session) if session.is_some() => session
                     .as_ref()
                     .is_some_and(|session| session.congestion_control.is_rate_driven()),
@@ -3139,11 +3149,7 @@ impl MpSessionManager {
                     continue;
                 }
             };
-            let Some(candidate_slot) = self.candidates.get(&peer_id).map(|entry| entry.clone())
-            else {
-                continue;
-            };
-            let candidates = candidate_slot.lock().await;
+            let candidates = peer_slot.candidates.lock().await;
             let resolved_routes = self.resolved_egress_routes.lock().await;
             for path in telemetry {
                 let Some(key) = candidates.key_for_addresses(path.local_addr, path.remote_addr)
@@ -3384,18 +3390,18 @@ impl MpSessionManager {
     }
 
     pub(crate) async fn reap_closed_sessions(&self) -> usize {
-        let sessions = self
-            .sessions
+        let peer_slots = self
+            .peers
             .iter()
             .map(|entry| (*entry.key(), entry.value().clone()))
             .collect::<Vec<_>>();
-        let mut closed_peers: Vec<(PeerId, SessionSlot, Option<MpSessionHandle>)> = Vec::new();
+        let mut closed_peers: Vec<(PeerId, PeerEntry, Option<MpSessionHandle>)> = Vec::new();
         let now = Instant::now();
-        for (peer_id, slot) in sessions {
-            let session = slot.lock().await;
+        for (peer_id, peer_slot) in peer_slots {
+            let session = peer_slot.session.lock().await;
             match session.as_ref() {
                 Some(session) if session.handle.is_closed() => {
-                    closed_peers.push((peer_id, slot.clone(), Some(session.handle.clone())));
+                    closed_peers.push((peer_id, peer_slot.clone(), Some(session.handle.clone())));
                 }
                 Some(_) => {
                     self.empty_since.remove(&peer_id);
@@ -3414,19 +3420,19 @@ impl MpSessionManager {
                     }
                     let since = *self.empty_since.entry(peer_id).or_insert(now);
                     if now.saturating_duration_since(since) >= EMPTY_SESSION_GRACE {
-                        closed_peers.push((peer_id, slot.clone(), None));
+                        closed_peers.push((peer_id, peer_slot.clone(), None));
                     }
                 }
             }
         }
 
         let mut reaped = 0usize;
-        for (peer_id, slot, expected_closed) in closed_peers {
-            let mut session = slot.lock().await;
+        for (peer_id, peer_slot, expected_closed) in closed_peers {
+            let mut session = peer_slot.session.lock().await;
             let still_current_slot = self
-                .sessions
+                .peers
                 .get(&peer_id)
-                .is_some_and(|current| Arc::ptr_eq(current.value(), &slot));
+                .is_some_and(|current| Arc::ptr_eq(current.value(), &peer_slot));
             if !still_current_slot {
                 continue;
             }
@@ -3449,27 +3455,22 @@ impl MpSessionManager {
             if !still_reapable {
                 continue;
             }
-            let candidate_slot = self.candidates.get(&peer_id).map(|entry| entry.clone());
-            *session = None;
-            self.primary_keys.remove(&peer_id);
-            self.session_fingerprints.remove(&peer_id);
-            self.empty_since.remove(&peer_id);
             let removed_slot = self
-                .sessions
-                .remove_if(&peer_id, |_, current| Arc::ptr_eq(current, &slot))
+                .peers
+                .remove_if(&peer_id, |_, current| Arc::ptr_eq(current, &peer_slot))
                 .is_some();
             if removed_slot {
-                if let Some(candidate_slot) = candidate_slot {
-                    self.candidates
-                        .remove_if(&peer_id, |_, current| Arc::ptr_eq(current, &candidate_slot));
-                }
+                *session = None;
+                self.primary_keys.remove(&peer_id);
+                self.session_fingerprints.remove(&peer_id);
+                self.empty_since.remove(&peer_id);
                 self.optimization_snapshots.remove(&peer_id);
                 self.manual_paths
                     .retain(|_, tracked| tracked.peer_id != peer_id);
                 reaped += 1;
                 tracing::info!(
                     peer_id,
-                    "reaped closed MP session and removed its candidate table"
+                    "reaped closed MP session and removed its unified peer slot"
                 );
             }
         }
@@ -3483,15 +3484,16 @@ impl MpSessionManager {
 
     async fn prune_failed_and_stale_candidates(&self) -> usize {
         let slots = self
-            .candidates
+            .peers
             .iter()
             .map(|entry| (*entry.key(), entry.value().clone()))
             .collect::<Vec<_>>();
         let now = Instant::now();
         let mut removed_count = 0;
 
-        for (peer_id, candidate_slot) in slots {
-            let removed = candidate_slot
+        for (_peer_id, peer_slot) in slots {
+            let removed = peer_slot
+                .candidates
                 .lock()
                 .await
                 .prune_failed_and_stale_validations(now, PATH_VALIDATION_TIMEOUT);
@@ -3500,13 +3502,9 @@ impl MpSessionManager {
             }
             removed_count += removed.len();
 
-            let handle = if let Some(session_slot) =
-                self.sessions.get(&peer_id).map(|entry| entry.clone())
-            {
-                let session = session_slot.lock().await;
+            let handle = {
+                let session = peer_slot.session.lock().await;
                 session.as_ref().map(|session| session.handle.clone())
-            } else {
-                None
             };
             let Some(handle) = handle else {
                 continue;
@@ -3569,11 +3567,10 @@ impl MpSessionManager {
                 .and_then(|lookup| lookup(peer_id))
         };
         let mut peer_ids = self
-            .candidates
+            .peers
             .iter()
             .map(|entry| *entry.key())
             .collect::<HashSet<_>>();
-        peer_ids.extend(self.sessions.iter().map(|entry| *entry.key()));
         peer_ids.extend(self.optimization_snapshots.iter().map(|entry| *entry.key()));
         peer_ids.extend(self.faketcp_upgrades.iter().map(|entry| *entry.key()));
 
@@ -3599,8 +3596,8 @@ impl MpSessionManager {
             // `effective_congestion_control` string, but only the latter
             // should ever set `reconnect_required`.
             let (handle, effective_congestion_control, has_live_session) =
-                if let Some(slot) = self.sessions.get(&peer_id).map(|entry| entry.clone()) {
-                    match slot.try_lock() {
+                if let Some(peer_slot) = self.get_peer_entry(peer_id) {
+                    match peer_slot.session.try_lock() {
                         Ok(session) => session
                             .as_ref()
                             .map(|session| {
@@ -3687,8 +3684,8 @@ impl MpSessionManager {
 
             let first_hop_loss = self.first_hop_loss_snapshot();
             let (mut paths, switch_threshold_micros, active_tier) =
-                if let Some(slot) = self.candidates.get(&peer_id).map(|entry| entry.clone()) {
-                    match slot.try_lock() {
+                if let Some(peer_slot) = self.get_peer_entry(peer_id) {
+                    match peer_slot.candidates.try_lock() {
                         Ok(candidates) => {
                             let incumbents = optimization
                                 .as_ref()
@@ -4012,14 +4009,14 @@ impl MpSessionManager {
         }
         let budgets = capacities.into_values().collect::<Vec<_>>();
         let kmax = config.kmax as usize;
-        let session_slots = self
-            .sessions
+        let peer_slots = self
+            .peers
             .iter()
-            .map(|session| (*session.key(), session.value().clone()))
+            .map(|entry| (*entry.key(), entry.value().clone()))
             .collect::<Vec<_>>();
-        let mut peer_ids = Vec::with_capacity(session_slots.len());
-        for (peer_id, slot) in session_slots {
-            match slot.try_lock() {
+        let mut peer_ids = Vec::with_capacity(peer_slots.len());
+        for (peer_id, peer_slot) in peer_slots {
+            match peer_slot.session.try_lock() {
                 Ok(session) if session.is_some() => peer_ids.push(peer_id),
                 Ok(_) => tracing::debug!(
                     peer_id,
@@ -4058,10 +4055,8 @@ impl MpSessionManager {
         path_policies: &[MpPathPolicy],
     ) -> Result<MpOptimizationSnapshot, TunnelError> {
         let (handle, rate_driven) = self.ready_session(peer_id).await?;
-        let candidate_slot = self
-            .candidates
-            .get(&peer_id)
-            .map(|entry| entry.clone())
+        let peer_slot = self
+            .get_peer_entry(peer_id)
             .ok_or_else(|| TunnelError::InternalError("mpquic candidates not found".into()))?;
 
         // MP_SQM_PLAN.md S2.3: resolved once per candidate, from the same
@@ -4070,7 +4065,7 @@ impl MpSessionManager {
         // re-resolves independently -- see `resolve_candidate_path_policy`.
         let params = self.selection_params().await;
         let (candidate_count, input, incumbents) = {
-            let candidates = candidate_slot.lock().await;
+            let candidates = peer_slot.candidates.lock().await;
             // The incumbents are what the last selection chose, not every
             // path that is `AVAILABLE`: a path that has just been validated is
             // `AVAILABLE` too, and must not count as an incumbent.
@@ -4187,12 +4182,10 @@ impl MpSessionManager {
         budgets: &[ResourceCapacity],
         path_policies: &[MpPathPolicy],
     ) -> Result<MpOptimizationSnapshot, TunnelError> {
-        let candidate_slot = self
-            .candidates
-            .get(&peer_id)
-            .map(|entry| entry.clone())
+        let peer_slot = self
+            .get_peer_entry(peer_id)
             .ok_or_else(|| TunnelError::InternalError("mpquic candidates not found".into()))?;
-        if !candidate_slot.lock().await.mark_dead(key) {
+        if !peer_slot.candidates.lock().await.mark_dead(key) {
             return Err(TunnelError::InternalError(format!(
                 "mpquic path {:?} is not tracked",
                 key
@@ -4211,10 +4204,10 @@ impl MpSessionManager {
         peer_id: PeerId,
         carrier_kind: super::mp_path::CarrierKind,
     ) -> bool {
-        let Some(slot) = self.candidates.get(&peer_id).map(|entry| entry.clone()) else {
+        let Some(peer_slot) = self.get_peer_entry(peer_id) else {
             return false;
         };
-        let candidates = slot.lock().await;
+        let candidates = peer_slot.candidates.lock().await;
         candidates.live_of_kind(carrier_kind).next().is_some()
     }
 
@@ -4225,10 +4218,10 @@ impl MpSessionManager {
         peer_id: PeerId,
         carrier_kind: super::mp_path::CarrierKind,
     ) -> Vec<Option<String>> {
-        let Some(slot) = self.candidates.get(&peer_id).map(|entry| entry.clone()) else {
+        let Some(peer_slot) = self.get_peer_entry(peer_id) else {
             return Vec::new();
         };
-        let candidates = slot.lock().await;
+        let candidates = peer_slot.candidates.lock().await;
         candidates
             .live_of_kind(carrier_kind)
             // `egress_device_name` also survives the move into a WAN group,
@@ -4254,7 +4247,7 @@ impl MpSessionManager {
             .punch_drops
             .get(&(peer_id, carrier_kind))
             .map(|drop| drop.held_until);
-        let Some(slot) = self.candidates.get(&peer_id).map(|entry| entry.clone()) else {
+        let Some(peer_slot) = self.get_peer_entry(peer_id) else {
             return PunchWanSummary {
                 held_until,
                 ..PunchWanSummary::default()
@@ -4266,7 +4259,7 @@ impl MpSessionManager {
             .get(&peer_id)
             .map(|snapshot| snapshot.active_paths.clone())
             .unwrap_or_default();
-        let candidates = slot.lock().await;
+        let candidates = peer_slot.candidates.lock().await;
         let mut summary = PunchWanSummary::default();
         // Whether to punch another path depends on the WANs that already have
         // a direct path to this peer over any carrier, not on this kind's alone:
@@ -4322,10 +4315,10 @@ impl MpSessionManager {
         peer_id: PeerId,
         egress_first_hop_peer_id: PeerId,
     ) -> bool {
-        let Some(slot) = self.candidates.get(&peer_id).map(|entry| entry.clone()) else {
+        let Some(peer_slot) = self.get_peer_entry(peer_id) else {
             return false;
         };
-        let candidates = slot.lock().await;
+        let candidates = peer_slot.candidates.lock().await;
         candidates
             .live_of_kind(super::mp_path::CarrierKind::RelayNextHop)
             .any(|candidate| {
@@ -4342,13 +4335,13 @@ impl MpSessionManager {
     /// torn down here: the selector gives way from it and the idle reaper
     /// removes it.
     pub(crate) async fn live_relay_path_count(&self, peer_id: PeerId) -> usize {
-        let Some(slot) = self.candidates.get(&peer_id).map(|entry| entry.clone()) else {
+        let Some(peer_slot) = self.get_peer_entry(peer_id) else {
             return 0;
         };
         let first_hop_loss = self.first_hop_loss_snapshot();
         let lossy_loss =
             super::mp_path::FirstHopHealth::lossy_line(self.selection_params().await.lossy_loss);
-        let candidates = slot.lock().await;
+        let candidates = peer_slot.candidates.lock().await;
         candidates
             .live_of_kind(super::mp_path::CarrierKind::RelayNextHop)
             .filter(|candidate| {
@@ -4366,15 +4359,15 @@ impl MpSessionManager {
 
     #[cfg(test)]
     pub(crate) fn tracked_peer_count(&self) -> usize {
-        self.sessions.len()
+        self.peers.len()
     }
 
     #[cfg(test)]
     pub(crate) async fn tracked_candidate_count(&self, peer_id: PeerId) -> usize {
-        let Some(slot) = self.candidates.get(&peer_id).map(|entry| entry.clone()) else {
+        let Some(peer_slot) = self.get_peer_entry(peer_id) else {
             return 0;
         };
-        let candidates = slot.lock().await;
+        let candidates = peer_slot.candidates.lock().await;
         candidates.len()
     }
 
@@ -4384,9 +4377,24 @@ impl MpSessionManager {
         peer_id: PeerId,
         key: &crate::tunnel::mpquic::PathKey,
     ) -> Option<crate::connectivity::mp::mp_path::PathLifecycleState> {
-        let slot = self.candidates.get(&peer_id).map(|entry| entry.clone())?;
-        let candidates = slot.lock().await;
+        let peer_slot = self.get_peer_entry(peer_id)?;
+        let candidates = peer_slot.candidates.lock().await;
         candidates.get(key).map(|candidate| candidate.state)
+    }
+
+    #[cfg(test)]
+    fn insert_test_session(&self, peer_id: PeerId, session: Option<Session>) {
+        let entry = self.peer_entry(peer_id);
+        *entry.session.try_lock().expect("test session unlocked") = session;
+    }
+
+    #[cfg(test)]
+    fn insert_test_candidates(&self, peer_id: PeerId, table: MpCandidateTable) {
+        let entry = self.peer_entry(peer_id);
+        *entry
+            .candidates
+            .try_lock()
+            .expect("test candidates unlocked") = table;
     }
 }
 
@@ -4729,16 +4737,14 @@ mod tests {
         let mut candidates = MpCandidateTable::default();
         candidates.upsert(spec, Instant::now());
         candidates.set_state(&key, PathLifecycleState::AVAILABLE);
-        manager
-            .candidates
-            .insert(7, Arc::new(Mutex::new(candidates)));
-        manager.sessions.insert(
+        manager.insert_test_candidates(7, candidates);
+        manager.insert_test_session(
             7,
-            Arc::new(Mutex::new(Some(Session {
+            Some(Session {
                 handle: MpSessionHandle::closed_for_test(),
                 congestion_control: CongestionControlProfile::EngineDefault,
                 is_server: false,
-            }))),
+            }),
         );
         manager.manual_paths.insert(
             "manual://closed".into(),
@@ -4766,16 +4772,14 @@ mod tests {
         let mut candidates = MpCandidateTable::default();
         candidates.upsert(spec, Instant::now());
         candidates.set_state(&key, PathLifecycleState::AVAILABLE);
-        manager
-            .candidates
-            .insert(7, Arc::new(Mutex::new(candidates)));
-        manager.sessions.insert(
+        manager.insert_test_candidates(7, candidates);
+        manager.insert_test_session(
             7,
-            Arc::new(Mutex::new(Some(Session {
+            Some(Session {
                 handle: MpSessionHandle::closed_for_test(),
                 congestion_control: CongestionControlProfile::EngineDefault,
                 is_server: false,
-            }))),
+            }),
         );
 
         let tick = manager.run_control_tick().await.unwrap();
@@ -4801,16 +4805,14 @@ mod tests {
         let mut candidates = MpCandidateTable::default();
         candidates.upsert(spec, Instant::now());
         candidates.set_state(&key, PathLifecycleState::AVAILABLE);
-        manager
-            .candidates
-            .insert(7, Arc::new(Mutex::new(candidates)));
-        manager.sessions.insert(
+        manager.insert_test_candidates(7, candidates);
+        manager.insert_test_session(
             7,
-            Arc::new(Mutex::new(Some(Session {
+            Some(Session {
                 handle: MpSessionHandle::closed_for_test(),
                 congestion_control: CongestionControlProfile::EngineDefault,
                 is_server: false,
-            }))),
+            }),
         );
         manager.manual_paths.insert(
             "manual://removed-peer".into(),
@@ -4828,13 +4830,13 @@ mod tests {
     #[tokio::test]
     async fn runtime_snapshot_reports_instantiated_cc_not_new_desired_config() {
         let manager = MpSessionManager::new(test_egress_quality_manager());
-        manager.sessions.insert(
+        manager.insert_test_session(
             7,
-            Arc::new(Mutex::new(Some(Session {
+            Some(Session {
                 handle: MpSessionHandle::closed_for_test(),
                 congestion_control: CongestionControlProfile::Bbr,
                 is_server: false,
-            }))),
+            }),
         );
         manager.config.write().await.congestion_control = "cubic".into();
 
@@ -4860,7 +4862,7 @@ mod tests {
     #[tokio::test]
     async fn runtime_snapshot_does_not_require_reconnect_with_no_live_session() {
         let manager = MpSessionManager::new(test_egress_quality_manager());
-        manager.sessions.insert(7, Arc::new(Mutex::new(None)));
+        manager.insert_test_session(7, None);
         manager.config.write().await.congestion_control = "cubic".into();
 
         let snapshots = manager.runtime_snapshots().await.unwrap();
@@ -4881,13 +4883,13 @@ mod tests {
     #[tokio::test]
     async fn set_config_hot_field_change_never_requires_reconnect() {
         let manager = MpSessionManager::new(test_egress_quality_manager());
-        manager.sessions.insert(
+        manager.insert_test_session(
             7,
-            Arc::new(Mutex::new(Some(Session {
+            Some(Session {
                 handle: MpSessionHandle::closed_for_test(),
                 congestion_control: CongestionControlProfile::EngineDefault,
                 is_server: false,
-            }))),
+            }),
         );
         let mut config = gen_default_mp_config();
         config.enabled = true;
@@ -4917,13 +4919,13 @@ mod tests {
         let mut config = gen_default_mp_config();
         config.enabled = true;
         manager.set_config(config.clone()).await.unwrap();
-        manager.sessions.insert(
+        manager.insert_test_session(
             7,
-            Arc::new(Mutex::new(Some(Session {
+            Some(Session {
                 handle: MpSessionHandle::closed_for_test(),
                 congestion_control: CongestionControlProfile::EngineDefault,
                 is_server: false,
-            }))),
+            }),
         );
         manager
             .session_fingerprints
@@ -4969,16 +4971,14 @@ mod tests {
         let mut candidates = MpCandidateTable::default();
         candidates.upsert(spec, Instant::now());
         candidates.set_state(&key, PathLifecycleState::AVAILABLE);
-        manager
-            .candidates
-            .insert(7, Arc::new(Mutex::new(candidates)));
-        manager.sessions.insert(
+        manager.insert_test_candidates(7, candidates);
+        manager.insert_test_session(
             7,
-            Arc::new(Mutex::new(Some(Session {
+            Some(Session {
                 handle: MpSessionHandle::closed_for_test(),
                 congestion_control: CongestionControlProfile::EngineDefault,
                 is_server: false,
-            }))),
+            }),
         );
 
         let mut config = gen_default_mp_config();
@@ -5296,13 +5296,13 @@ mod tests {
             .expect("connector must surface its MpSessionHandle");
 
         let manager = MpSessionManager::new(test_egress_quality_manager());
-        manager.sessions.insert(
+        manager.insert_test_session(
             99,
-            Arc::new(Mutex::new(Some(Session {
+            Some(Session {
                 handle: client_handle.clone(),
                 congestion_control: CongestionControlProfile::EngineDefault,
                 is_server: false,
-            }))),
+            }),
         );
 
         let mut config = gen_default_mp_config();
@@ -5459,9 +5459,7 @@ mod tests {
             now - PATH_VALIDATION_TIMEOUT - std::time::Duration::from_millis(1),
         );
         candidates.begin_validation(&stale_key);
-        manager
-            .candidates
-            .insert(7, Arc::new(Mutex::new(candidates)));
+        manager.insert_test_candidates(7, candidates);
 
         let pruned = manager.prune_failed_and_stale_candidates().await;
 
@@ -5492,9 +5490,7 @@ mod tests {
         candidates.set_state(&relay_key, PathLifecycleState::AVAILABLE);
         candidates.upsert(direct, now);
         candidates.set_state(&direct_key, PathLifecycleState::AVAILABLE);
-        manager
-            .candidates
-            .insert(7, Arc::new(Mutex::new(candidates)));
+        manager.insert_test_candidates(7, candidates);
 
         let mut config = gen_default_mp_config();
         config.enabled = true;
@@ -5526,9 +5522,7 @@ mod tests {
         let mut candidates = MpCandidateTable::default();
         candidates.upsert(spec, Instant::now());
         candidates.set_state(&key, PathLifecycleState::AVAILABLE);
-        manager
-            .candidates
-            .insert(7, Arc::new(Mutex::new(candidates)));
+        manager.insert_test_candidates(7, candidates);
 
         let mut config = gen_default_mp_config();
         config.enabled = true;
@@ -5540,8 +5534,8 @@ mod tests {
         }];
         manager.set_config(config.clone()).await.unwrap();
         {
-            let slot = manager.candidates.get(&7).unwrap().clone();
-            let candidates = slot.lock().await;
+            let slot = manager.peers.get(&7).unwrap().clone();
+            let candidates = slot.candidates.lock().await;
             let candidate = candidates.get(&key).unwrap();
             assert_eq!(
                 candidate.spec.local_resource,
@@ -5555,8 +5549,8 @@ mod tests {
 
         config.resource_groups.clear();
         manager.set_config(config).await.unwrap();
-        let slot = manager.candidates.get(&7).unwrap().clone();
-        let candidates = slot.lock().await;
+        let slot = manager.peers.get(&7).unwrap().clone();
+        let candidates = slot.candidates.lock().await;
         let candidate = candidates.get(&key).unwrap();
         assert_eq!(
             candidate.spec.local_resource,
@@ -5581,9 +5575,7 @@ mod tests {
         let mut candidates = MpCandidateTable::default();
         candidates.upsert(spec, Instant::now());
         candidates.set_state(&key, PathLifecycleState::AVAILABLE);
-        manager
-            .candidates
-            .insert(7, Arc::new(Mutex::new(candidates)));
+        manager.insert_test_candidates(7, candidates);
 
         let mut enabled = gen_default_mp_config();
         enabled.enabled = true;
@@ -5594,7 +5586,7 @@ mod tests {
         disabled.enabled = false;
         manager.set_config(disabled).await.unwrap();
 
-        assert!(manager.candidates.is_empty());
+        assert!(manager.peers.is_empty());
         assert!(manager.optimization_snapshots.is_empty());
         assert!(manager.runtime_snapshots().await.unwrap().is_empty());
     }
@@ -5605,7 +5597,7 @@ mod tests {
         let mut config = gen_default_mp_config();
         config.enabled = true;
         manager.set_config(config).await.unwrap();
-        manager.sessions.insert(7, Arc::new(Mutex::new(None)));
+        manager.insert_test_session(7, None);
 
         let tick = manager.run_control_tick().await;
 
@@ -5621,14 +5613,11 @@ mod tests {
     #[tokio::test]
     async fn an_empty_session_slot_is_reaped_after_the_grace_period() {
         let manager = MpSessionManager::new(test_egress_quality_manager());
-        manager.sessions.insert(7, Arc::new(Mutex::new(None)));
-        manager
-            .candidates
-            .insert(7, Arc::new(Mutex::new(MpCandidateTable::default())));
+        manager.insert_test_session(7, None);
         let long_ago = Instant::now() - EMPTY_SESSION_GRACE - std::time::Duration::from_secs(1);
 
         assert_eq!(manager.reap_closed_sessions().await, 0, "just emptied");
-        assert!(manager.sessions.contains_key(&7));
+        assert!(manager.peers.contains_key(&7));
 
         let establishment = manager.establishing.entry(7).or_default().clone();
         manager.empty_since.insert(7, long_ago);
@@ -5636,12 +5625,11 @@ mod tests {
             let _handshake = establishment.begin(false, Arc::new(tokio::sync::Notify::new()));
             assert_eq!(manager.reap_closed_sessions().await, 0, "a handshake is running");
         }
-        assert!(manager.sessions.contains_key(&7));
+        assert!(manager.peers.contains_key(&7));
 
         manager.empty_since.insert(7, long_ago);
         assert_eq!(manager.reap_closed_sessions().await, 1);
-        assert!(!manager.sessions.contains_key(&7));
-        assert!(!manager.candidates.contains_key(&7));
+        assert!(!manager.peers.contains_key(&7));
     }
 
     #[test]
@@ -5670,9 +5658,7 @@ mod tests {
         let mut candidates = MpCandidateTable::default();
         candidates.upsert(spec, Instant::now());
         candidates.set_state(&key, PathLifecycleState::AVAILABLE);
-        manager
-            .candidates
-            .insert(7, Arc::new(Mutex::new(candidates)));
+        manager.insert_test_candidates(7, candidates);
 
         let changed = manager
             .apply_path_events(7, vec![MpPathEvent::Down(key)])
@@ -5893,9 +5879,7 @@ mod tests {
         candidates.get_mut(&b_key).unwrap().measurements.observed_local_addr =
             Some(wan_1_other_port);
         candidates.get_mut(&c_key).unwrap().measurements.observed_local_addr = Some(wan_2);
-        manager
-            .candidates
-            .insert(7, Arc::new(Mutex::new(candidates)));
+        manager.insert_test_candidates(7, candidates);
 
         let summary = manager.punch_wan_summary(7, CarrierKind::UdpPunch).await;
         assert_eq!(summary.live, 4);
@@ -5907,9 +5891,10 @@ mod tests {
         );
 
         manager
-            .candidates
+            .peers
             .get(&7)
             .unwrap()
+            .candidates
             .lock()
             .await
             .set_state(&c_key, PathLifecycleState::Dead);
@@ -5957,9 +5942,7 @@ mod tests {
         let wan: SocketAddr = "198.51.100.1:40001".parse().unwrap();
         candidates.get_mut(&udp_key).unwrap().measurements.observed_local_addr = Some(wan);
         candidates.get_mut(&tcp_key).unwrap().measurements.observed_local_addr = Some(wan);
-        manager
-            .candidates
-            .insert(7, Arc::new(Mutex::new(candidates)));
+        manager.insert_test_candidates(7, candidates);
 
         let summary = manager.punch_wan_summary(7, CarrierKind::FakeTcpPunch).await;
         assert_eq!(summary.live, 2, "UDP and FakeTCP count, the relay does not");
@@ -6000,9 +5983,7 @@ mod tests {
             0,
             crate::connectivity::mp::mp_path::LOSSY_PATH_LOSS,
         );
-        manager
-            .candidates
-            .insert(7, Arc::new(Mutex::new(candidates)));
+        manager.insert_test_candidates(7, candidates);
 
         let summary = manager.punch_wan_summary(7, CarrierKind::FakeTcpPunch).await;
         let mut progress = MpPunchProgress::default();
@@ -6047,9 +6028,7 @@ mod tests {
         for key in &keys {
             candidates.get_mut(key).unwrap().measurements.observed_local_addr = Some(wan);
         }
-        manager
-            .candidates
-            .insert(9, Arc::new(Mutex::new(candidates)));
+        manager.insert_test_candidates(9, candidates);
         let held = |manager: &MpSessionManager| {
             manager
                 .punch_drops
@@ -6083,8 +6062,8 @@ mod tests {
 
         // a path the peer answers on is not a silent drop and ends the streak
         {
-            let slot = manager.candidates.get(&9).unwrap().clone();
-            let mut candidates = slot.lock().await;
+            let slot = manager.peers.get(&9).unwrap().clone();
+            let mut candidates = slot.candidates.lock().await;
             candidates.record_received(&keys[2], 1_200);
             assert!(candidates.get(&keys[2]).unwrap().heard_since_validated());
         }
@@ -6174,15 +6153,14 @@ mod tests {
                 measurements.observed_local_addr = Some(wan);
                 measurements.propagation_rtt_micros = srtt;
             }
-            manager
-                .candidates
-                .insert(peer_id, Arc::new(Mutex::new(candidates)));
+            manager.insert_test_candidates(peer_id, candidates);
         }
 
         assert_eq!(manager.retire_duplicate_wan_paths(&[]).await.unwrap(), 1);
-        let untouched = manager.candidates.get(&3).unwrap().clone();
+        let untouched = manager.peers.get(&3).unwrap().clone();
         assert!(
             untouched
+                .candidates
                 .lock()
                 .await
                 .iter()
@@ -6218,9 +6196,7 @@ mod tests {
             candidates.upsert(path, Instant::now());
             candidates.set_state(&key, PathLifecycleState::AVAILABLE);
         }
-        manager
-            .candidates
-            .insert(7, Arc::new(Mutex::new(candidates)));
+        manager.insert_test_candidates(7, candidates);
 
         let current_wan_a = inventory_interface(
             wan_a_id.clone(),
@@ -6293,9 +6269,7 @@ mod tests {
         candidates.upsert(other, Instant::now());
         candidates.set_state(&first_key, PathLifecycleState::AVAILABLE);
         candidates.set_state(&other_key, PathLifecycleState::AVAILABLE);
-        manager
-            .candidates
-            .insert(7, Arc::new(Mutex::new(candidates)));
+        manager.insert_test_candidates(7, candidates);
 
         assert!(manager.has_live_relay_egress(7, 31).await);
         assert!(manager.has_live_relay_egress(7, 32).await);
@@ -6341,16 +6315,14 @@ mod tests {
         let mut candidates = MpCandidateTable::default();
         candidates.upsert(only, Instant::now());
         candidates.set_state(&only_key, PathLifecycleState::AVAILABLE);
-        manager
-            .candidates
-            .insert(7, Arc::new(Mutex::new(candidates)));
-        manager.sessions.insert(
+        manager.insert_test_candidates(7, candidates);
+        manager.insert_test_session(
             7,
-            Arc::new(Mutex::new(Some(Session {
+            Some(Session {
                 handle: MpSessionHandle::refusing_remove_path_for_test(),
                 congestion_control: CongestionControlProfile::EngineDefault,
                 is_server: false,
-            }))),
+            }),
         );
 
         let retired = manager
@@ -7102,9 +7074,7 @@ mod tests {
     async fn a_relay_path_over_a_lossy_first_hop_does_not_use_the_relay_path_budget() {
         let manager = MpSessionManager::new(test_egress_quality_manager());
         let (candidates, _near, _far) = two_relay_paths();
-        manager
-            .candidates
-            .insert(7, Arc::new(Mutex::new(candidates)));
+        manager.insert_test_candidates(7, candidates);
         assert_eq!(manager.live_relay_path_count(7).await, 2);
 
         manager.set_first_hop_loss(HashMap::from([(11, 1.0)]));
@@ -7587,9 +7557,7 @@ mod tests {
             ..Default::default()
         });
         let (candidates, _near, _far) = two_relay_paths();
-        manager
-            .candidates
-            .insert(7, Arc::new(Mutex::new(candidates)));
+        manager.insert_test_candidates(7, candidates);
         manager.set_first_hop_loss(HashMap::from([(11, 0.05), (12, 0.15)]));
         assert_eq!(manager.live_relay_path_count(7).await, 1);
     }
@@ -7934,9 +7902,7 @@ mod tests {
                 observed_local_addr: None,
             },
         );
-        manager
-            .candidates
-            .insert(7, Arc::new(Mutex::new(candidates)));
+        manager.insert_test_candidates(7, candidates);
         manager.optimization_snapshots.insert(
             7,
             MpOptimizationSnapshot {
@@ -7985,9 +7951,8 @@ mod tests {
     #[tokio::test]
     async fn runtime_snapshot_does_not_wait_for_a_busy_session_slot() {
         let manager = MpSessionManager::new(test_egress_quality_manager());
-        let slot = Arc::new(Mutex::new(None));
-        manager.sessions.insert(7, slot.clone());
-        let _busy = slot.lock().await;
+        let peer_slot = manager.peer_entry(7);
+        let _busy = peer_slot.session.lock().await;
 
         let bounded = tokio::time::timeout(
             std::time::Duration::from_millis(100),
@@ -8007,13 +7972,13 @@ mod tests {
     async fn runtime_snapshot_still_sees_the_live_session_while_a_path_is_added() {
         let manager = Arc::new(MpSessionManager::new(test_egress_quality_manager()));
         let (handle, _driver) = MpSessionHandle::unanswered_for_test();
-        manager.sessions.insert(
+        manager.insert_test_session(
             7,
-            Arc::new(Mutex::new(Some(Session {
+            Some(Session {
                 handle,
                 congestion_control: CongestionControlProfile::Cubic,
                 is_server: false,
-            }))),
+            }),
         );
         let a: SocketAddr = "127.0.0.1:41101".parse().unwrap();
         let b: SocketAddr = "127.0.0.1:41102".parse().unwrap();
@@ -8245,8 +8210,8 @@ mod tests {
         }
         let queued = queued.expect("real connection exhausts its path slots");
         assert!(!mounted.is_empty());
-        let slot = a.sessions.get(&2).unwrap().clone();
-        let handle = MpSessionManager::session_handle(&slot).await.unwrap();
+        let peer_slot = a.peers.get(&2).unwrap().clone();
+        let handle = MpSessionManager::session_handle(&peer_slot).await.unwrap();
         let removed = mounted.pop().unwrap();
         handle.remove_path(removed.local_addr, removed.remote_addr).await.unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
@@ -8651,8 +8616,8 @@ mod tests {
         // A slow measured round trip, so the selector keeps the first path;
         // the transport underneath stays real for everything that follows.
         {
-            let candidate_slot = manager_a.candidates.get(&2).unwrap().clone();
-            let mut candidates = candidate_slot.lock().await;
+            let peer_slot = manager_a.peers.get(&2).unwrap().clone();
+            let mut candidates = peer_slot.candidates.lock().await;
             candidates.observe_measurements(
                 &second_a_key,
                 PathMeasurements {
@@ -8861,8 +8826,8 @@ mod tests {
         // `up_mbps` and the peer cap this test injects below are ever the
         // binding constraint on the observed pacing rate.
         {
-            let candidate_slot = manager_a.candidates.get(&2).unwrap().clone();
-            let mut candidates = candidate_slot.lock().await;
+            let peer_slot = manager_a.peers.get(&2).unwrap().clone();
+            let mut candidates = peer_slot.candidates.lock().await;
             candidates.set_state(&key, PathLifecycleState::AVAILABLE);
             candidates.observe_measurements(
                 &key,
@@ -9347,16 +9312,14 @@ mod tests {
         let mut candidates = MpCandidateTable::default();
         candidates.upsert(spec.clone(), Instant::now());
         candidates.set_state(&key, PathLifecycleState::AVAILABLE);
-        client_manager
-            .candidates
-            .insert(7, Arc::new(Mutex::new(candidates)));
-        client_manager.sessions.insert(
+        client_manager.insert_test_candidates(7, candidates);
+        client_manager.insert_test_session(
             7,
-            Arc::new(Mutex::new(Some(Session {
+            Some(Session {
                 handle: MpSessionHandle::closed_for_test(),
                 congestion_control: CongestionControlProfile::EngineDefault,
                 is_server: false,
-            }))),
+            }),
         );
 
         let server_spec = path_spec(server_path, client_addr);
@@ -9407,16 +9370,14 @@ mod tests {
         let mut candidates = MpCandidateTable::default();
         candidates.upsert(old_spec, Instant::now());
         candidates.set_state(&old_key, PathLifecycleState::AVAILABLE);
-        client_manager
-            .candidates
-            .insert(7, Arc::new(Mutex::new(candidates)));
-        client_manager.sessions.insert(
+        client_manager.insert_test_candidates(7, candidates);
+        client_manager.insert_test_session(
             7,
-            Arc::new(Mutex::new(Some(Session {
+            Some(Session {
                 handle: MpSessionHandle::closed_for_test(),
                 congestion_control: CongestionControlProfile::EngineDefault,
                 is_server: false,
-            }))),
+            }),
         );
 
         let new_client_addr: std::net::SocketAddr = "127.0.0.1:41913".parse().unwrap();
@@ -9471,13 +9432,13 @@ mod tests {
         for peer_id in 1..=6u32 {
             let (handle, guard) = MpSessionHandle::unanswered_for_test();
             guards.push(guard);
-            manager.sessions.insert(
+            manager.insert_test_session(
                 peer_id,
-                Arc::new(Mutex::new(Some(Session {
+                Some(Session {
                     handle,
                     congestion_control: CongestionControlProfile::EngineDefault,
                     is_server: false,
-                }))),
+                }),
             );
         }
 
@@ -9542,8 +9503,8 @@ mod tests {
         let ghost_spec = path_spec(ghost_path, ghost_s);
         let ghost_key = ghost_spec.key;
         {
-            let slot = client_manager.candidates.get(&7).unwrap().clone();
-            let mut table = slot.lock().await;
+            let peer_slot = client_manager.peers.get(&7).unwrap().clone();
+            let mut table = peer_slot.candidates.lock().await;
             table.upsert(
                 ghost_spec,
                 Instant::now() - std::time::Duration::from_secs(30),
@@ -9593,17 +9554,15 @@ mod tests {
         table.set_state(&old_key1, PathLifecycleState::AVAILABLE);
         table.upsert(old_spec2, Instant::now());
         table.set_state(&old_key2, PathLifecycleState::AVAILABLE);
-        client_manager
-            .candidates
-            .insert(20, Arc::new(Mutex::new(table)));
+        client_manager.insert_test_candidates(20, table);
         client_manager.primary_keys.insert(20, old_key1);
-        client_manager.sessions.insert(
+        client_manager.insert_test_session(
             20,
-            Arc::new(Mutex::new(Some(Session {
+            Some(Session {
                 handle: old_handle,
                 congestion_control: CongestionControlProfile::EngineDefault,
                 is_server: true, // non-preferred for local_peer_id 10 < 20
-            }))),
+            }),
         );
 
         let new_l: std::net::SocketAddr = "127.0.0.1:42211".parse().unwrap();
@@ -9696,7 +9655,7 @@ mod tests {
             table.record_rtt(&key, srtt, srtt, pto, now);
         }
 
-        manager.candidates.insert(9, Arc::new(Mutex::new(table)));
+        manager.insert_test_candidates(9, table);
         manager.optimization_snapshots.insert(
             9,
             MpOptimizationSnapshot {
@@ -9739,14 +9698,14 @@ mod tests {
         table.upsert(sp.clone(), Instant::now());
         assert_eq!(table.get(&key).unwrap().state, PathLifecycleState::Validating);
         assert_eq!(table.get(&key).unwrap().session_id, 0);
-        manager.candidates.insert(31, Arc::new(Mutex::new(table)));
-        manager.sessions.insert(
+        manager.insert_test_candidates(31, table);
+        manager.insert_test_session(
             31,
-            Arc::new(Mutex::new(Some(Session {
+            Some(Session {
                 handle,
                 congestion_control: CongestionControlProfile::EngineDefault,
                 is_server: false,
-            }))),
+            }),
         );
 
         let result = manager
@@ -9770,17 +9729,14 @@ mod tests {
     #[tokio::test]
     async fn reap_closed_sessions_rechecks_empty_since_and_does_not_drop_new_offer_candidates() {
         let manager = Arc::new(MpSessionManager::new(test_egress_quality_manager()));
-        let slot: SessionSlot = Arc::new(Mutex::new(None));
-        let candidate_slot = Arc::new(Mutex::new(MpCandidateTable::default()));
-        manager.sessions.insert(32, slot.clone());
-        manager.candidates.insert(32, candidate_slot);
+        let peer_slot = manager.peer_entry(32);
         manager
             .empty_since
             .insert(32, Instant::now() - EMPTY_SESSION_GRACE - std::time::Duration::from_secs(1));
 
-        // Hold `slot` lock while reap Phase 1 collects peer 32, then simulate an offer
-        // clearing `empty_since` before Phase 2 acquires `slot`.
-        let guard = slot.lock().await;
+        // Hold `peer_slot.session` lock while reap runs, then simulate an offer
+        // clearing `empty_since` before reap acquires the slot lock.
+        let guard = peer_slot.session.lock().await;
         let reap_mgr = manager.clone();
         let reap_task = tokio::spawn(async move { reap_mgr.reap_closed_sessions().await });
         tokio::task::yield_now().await;
@@ -9793,8 +9749,7 @@ mod tests {
             reaped, 0,
             "reap_closed_sessions must re-check empty_since under the slot lock so a concurrent offer is not reaped"
         );
-        assert!(manager.sessions.contains_key(&32));
-        assert!(manager.candidates.contains_key(&32));
+        assert!(manager.peers.contains_key(&32));
     }
 
     #[tokio::test]
@@ -9815,14 +9770,13 @@ mod tests {
         table.upsert(sp, Instant::now());
         table.set_state(&key, PathLifecycleState::AVAILABLE);
         table.set_session_id(&key, old_handle.session_id());
-        let candidate_slot = Arc::new(Mutex::new(table));
-        let slot: SessionSlot = Arc::new(Mutex::new(Some(Session {
+        let peer_slot = manager.peer_entry(33);
+        *peer_slot.candidates.lock().await = table;
+        *peer_slot.session.lock().await = Some(Session {
             handle: old_handle,
             congestion_control: CongestionControlProfile::EngineDefault,
             is_server: false,
-        })));
-        manager.candidates.insert(33, candidate_slot.clone());
-        manager.sessions.insert(33, slot.clone());
+        });
 
         let refresh_mgr = manager.clone();
         let refresh_task = tokio::spawn(async move { refresh_mgr.refresh_path_telemetry(33).await });
@@ -9830,13 +9784,13 @@ mod tests {
 
         // Replace the session with `new_handle` while old refresh is in flight.
         {
-            let mut session = slot.lock().await;
+            let mut session = peer_slot.session.lock().await;
             *session = Some(Session {
                 handle: new_handle,
                 congestion_control: CongestionControlProfile::EngineDefault,
                 is_server: false,
             });
-            let mut candidates = candidate_slot.lock().await;
+            let mut candidates = peer_slot.candidates.lock().await;
             candidates.set_state(&key, PathLifecycleState::AVAILABLE);
             candidates.set_session_id(&key, new_session_id);
         }
@@ -9855,20 +9809,140 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stale_refresh_path_telemetry_after_forget_peer_does_not_corrupt_new_peer_slot() {
+        let manager = Arc::new(MpSessionManager::new(test_egress_quality_manager()));
+        let local: std::net::SocketAddr = "127.0.0.1:42431".parse().unwrap();
+        let remote: std::net::SocketAddr = "127.0.0.2:42432".parse().unwrap();
+        let (old_carrier, _) = channel_path_pair(local, remote);
+        let old_sp = path_spec(old_carrier, remote);
+        let key = old_sp.key;
+
+        let (old_handle, entered, release) =
+            MpSessionHandle::gated_down_event_for_test(vec![MpPathEvent::Down(key)], Vec::new());
+        let old_slot = manager.peer_entry(34);
+        {
+            let mut table = MpCandidateTable::default();
+            table.upsert(old_sp.clone(), Instant::now());
+            table.set_state(&key, PathLifecycleState::AVAILABLE);
+            table.set_session_id(&key, old_handle.session_id());
+            *old_slot.candidates.lock().await = table;
+            *old_slot.session.lock().await = Some(Session {
+                handle: old_handle,
+                congestion_control: CongestionControlProfile::EngineDefault,
+                is_server: false,
+            });
+        }
+
+        let refresh_mgr = manager.clone();
+        let refresh_task = tokio::spawn(async move { refresh_mgr.refresh_path_telemetry(34).await });
+        entered.notified().await;
+
+        // Forget peer 34 while the old refresh is paused in-flight, then recreate peer 34
+        // in a brand-new PeerSlot with a live session and the same PathKey.
+        assert!(manager.forget_peer(34).await);
+        assert!(
+            old_slot.session.lock().await.is_none(),
+            "forget_peer must clear the old slot's session so stale readers cannot treat it as live"
+        );
+
+        let (new_handle, _new_guard) = MpSessionHandle::unanswered_for_test();
+        let mut new_table = MpCandidateTable::default();
+        new_table.upsert(old_sp, Instant::now());
+        new_table.set_state(&key, PathLifecycleState::AVAILABLE);
+        new_table.set_session_id(&key, new_handle.session_id());
+        manager.insert_test_candidates(34, new_table);
+        manager.insert_test_session(
+            34,
+            Some(Session {
+                handle: new_handle,
+                congestion_control: CongestionControlProfile::EngineDefault,
+                is_server: false,
+            }),
+        );
+
+        // Release the stale old driver's Down(key) + empty snapshot reply.
+        release.notify_one();
+        let refreshed = refresh_task.await.unwrap().unwrap();
+        assert!(
+            refreshed.is_empty(),
+            "stale refresh against a forgotten peer slot must be discarded"
+        );
+        assert!(
+            manager
+                .candidate_state(34, &key)
+                .await
+                .is_some_and(|s| s.is_established()),
+            "stale refresh from a forgotten slot must never corrupt a newly created peer slot's candidates"
+        );
+    }
+
+    #[tokio::test]
+    async fn reap_closed_sessions_leaves_replacement_peer_slot_and_candidates_intact() {
+        let manager = Arc::new(MpSessionManager::new(test_egress_quality_manager()));
+        let old_slot = manager.peer_entry(35);
+        *old_slot.session.lock().await = Some(Session {
+            handle: MpSessionHandle::closed_for_test(),
+            congestion_control: CongestionControlProfile::EngineDefault,
+            is_server: false,
+        });
+
+        let local: std::net::SocketAddr = "127.0.0.1:42441".parse().unwrap();
+        let remote: std::net::SocketAddr = "127.0.0.2:42442".parse().unwrap();
+        let (carrier, _) = channel_path_pair(local, remote);
+        let sp = path_spec(carrier, remote);
+        let key = sp.key;
+
+        // Hold `old_slot.session` so reap cannot finish until after `forget_peer` replaces peer 35.
+        let guard = old_slot.session.lock().await;
+        let reap_mgr = manager.clone();
+        let reap_task = tokio::spawn(async move { reap_mgr.reap_closed_sessions().await });
+        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        // Replace peer 35 in `self.peers` with a brand-new live PeerSlot before releasing `old_slot`.
+        manager.peers.remove(&35);
+        let (new_handle, _new_guard) = MpSessionHandle::unanswered_for_test();
+        let mut new_table = MpCandidateTable::default();
+        new_table.upsert(sp, Instant::now());
+        new_table.set_state(&key, PathLifecycleState::AVAILABLE);
+        new_table.set_session_id(&key, new_handle.session_id());
+        manager.insert_test_candidates(35, new_table);
+        manager.insert_test_session(
+            35,
+            Some(Session {
+                handle: new_handle,
+                congestion_control: CongestionControlProfile::EngineDefault,
+                is_server: false,
+            }),
+        );
+        manager.primary_keys.insert(35, key);
+        drop(guard);
+
+        let reaped = reap_task.await.unwrap();
+        assert_eq!(reaped, 0, "reap must not reap a replaced peer slot");
+        assert!(manager.peers.contains_key(&35));
+        assert_eq!(manager.primary_keys.get(&35).map(|k| *k), Some(key));
+        assert!(
+            manager
+                .candidate_state(35, &key)
+                .await
+                .is_some_and(|s| s.is_established()),
+            "replacement peer slot's candidates must survive a concurrent reap of the old slot"
+        );
+    }
+
+    #[tokio::test]
     async fn runtime_snapshots_samples_standalone_session_even_when_managed_peer_stalls() {
         let manager = MpSessionManager::new(test_egress_quality_manager());
         let (stalled_handle, _stalled_guard) = MpSessionHandle::unanswered_for_test();
-        manager.sessions.insert(
+        manager.insert_test_session(
             41,
-            Arc::new(Mutex::new(Some(Session {
+            Some(Session {
                 handle: stalled_handle,
                 congestion_control: CongestionControlProfile::EngineDefault,
                 is_server: false,
-            }))),
+            }),
         );
-        manager
-            .candidates
-            .insert(41, Arc::new(Mutex::new(MpCandidateTable::default())));
 
         let local: std::net::SocketAddr = "127.0.0.1:42421".parse().unwrap();
         let remote: std::net::SocketAddr = "127.0.0.2:42422".parse().unwrap();

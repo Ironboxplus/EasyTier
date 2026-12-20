@@ -77,6 +77,10 @@ pub struct MpNetNs {
 pub struct MpNetNsGuard {
     #[cfg(target_os = "linux")]
     old_ns: Option<std::fs::File>,
+    // OS-thread `setns` state MUST never migrate across Tokio worker threads:
+    // keep the guard `!Send` so the compiler statically rejects holding it
+    // across `.await`.
+    _not_send: std::marker::PhantomData<*const ()>,
 }
 
 #[cfg(target_os = "linux")]
@@ -117,13 +121,21 @@ impl MpNetNs {
                     .unwrap_or_else(|e| panic!("failed to open netns {path}: {e}"));
                 nix::sched::setns(ns_file.as_fd(), nix::sched::CloneFlags::CLONE_NEWNET)
                     .unwrap_or_else(|e| panic!("failed to enter netns {path}: {e}"));
-                return MpNetNsGuard { old_ns };
+                return MpNetNsGuard {
+                    old_ns,
+                    _not_send: std::marker::PhantomData,
+                };
             }
-            MpNetNsGuard { old_ns: None }
+            MpNetNsGuard {
+                old_ns: None,
+                _not_send: std::marker::PhantomData,
+            }
         }
         #[cfg(not(target_os = "linux"))]
         {
-            MpNetNsGuard {}
+            MpNetNsGuard {
+                _not_send: std::marker::PhantomData,
+            }
         }
     }
 }

@@ -1101,16 +1101,15 @@ impl<TcpSocket: Send + 'static> crate::socket::SocketListener
             .peer_context
             .get_egress_inventory()
             .map(|inv| (*inv).clone());
-        let _netns_guard = crate::egress::platform::MpNetNs::from_namespace(
-            self.socket_context.netns.as_ref(),
-        )
-        .guard();
         let mut listener = crate::tunnel::mpquic::MpQuicTunnelListener::new_with_mp_config(
             self.url.clone(),
             &mp,
             egress_quality,
             egress_inventory,
         )?;
+        listener.set_netns(crate::egress::platform::MpNetNs::from_namespace(
+            self.socket_context.netns.as_ref(),
+        ));
         listener.listen().await?;
         self.url = listener.local_url();
         self.inner = Some(listener);

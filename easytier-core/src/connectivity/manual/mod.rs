@@ -82,14 +82,15 @@ pub(crate) async fn connect_mpquic_tunnel(
     let egress_inventory = peer_context
         .and_then(|ctx| ctx.get_egress_inventory())
         .map(|inv| (*inv).clone());
-    let _netns_guard =
-        crate::egress::platform::MpNetNs::from_namespace(socket_context.netns.as_ref()).guard();
     let mut connector = crate::tunnel::mpquic::MpQuicTunnelConnector::new_with_mp_config(
         url.clone(),
         &mp,
         egress_quality,
         egress_inventory,
     )?;
+    connector.set_netns(crate::egress::platform::MpNetNs::from_namespace(
+        socket_context.netns.as_ref(),
+    ));
     connector.set_ip_version(ip_version);
     Ok(connector.connect().await?)
 }

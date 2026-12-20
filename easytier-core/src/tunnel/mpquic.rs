@@ -1832,42 +1832,56 @@ fn aggregate_stream_aqm(
     ))
 }
 
+fn select_stream_aqm_carriers<F>(
+    path_specs: &[(SocketAddr, SocketAddr)],
+    standby_paths: &[(SocketAddr, SocketAddr)],
+    path_registry: &RwLock<MpPathRegistry>,
+    mut is_usable: F,
+) -> Option<(stream_queue::StreamAqm, Option<Arc<GovernedCarrier>>)>
+where
+    F: FnMut(SocketAddr, SocketAddr) -> bool,
+{
+    let registry = path_registry.read().ok()?;
+    let mut active_carriers = Vec::new();
+    let mut standby_usable_carriers = Vec::new();
+    for &(local, remote) in path_specs {
+        if !is_usable(local, remote) {
+            continue;
+        }
+        let Some(carrier) = registry.carrier_for_local(local) else {
+            continue;
+        };
+        if standby_paths.contains(&(local, remote)) {
+            standby_usable_carriers.push(carrier);
+        } else {
+            active_carriers.push(carrier);
+        }
+    }
+    if !active_carriers.is_empty() {
+        return aggregate_stream_aqm(&active_carriers);
+    }
+    if !standby_usable_carriers.is_empty() {
+        return aggregate_stream_aqm(&standby_usable_carriers).map(|(aqm, _)| (aqm, None));
+    }
+    // Initial handshake fallback only (before any path is validated): never
+    // aggregate unvalidated/abandoned secondary paths; use only the primary.
+    let primary_carrier = path_specs
+        .first()
+        .and_then(|(local, _)| registry.carrier_for_local(*local))?;
+    aggregate_stream_aqm(&[primary_carrier]).map(|(aqm, _)| (aqm, None))
+}
+
 fn active_session_stream_aqm(
     conn: &mut tquic::Connection,
     path_specs: &[(SocketAddr, SocketAddr)],
     standby_paths: &[(SocketAddr, SocketAddr)],
     path_registry: &RwLock<MpPathRegistry>,
 ) -> Option<(stream_queue::StreamAqm, Option<Arc<GovernedCarrier>>)> {
-    let registry = path_registry.read().ok()?;
-    let active_carriers: Vec<Arc<GovernedCarrier>> = path_specs
-        .iter()
-        .filter(|spec| {
-            !standby_paths.contains(*spec)
-                && conn
-                    .get_path(spec.0, spec.1)
-                    .is_ok_and(|path| path.state() == tquic::PathState::Validated)
+    select_stream_aqm_carriers(path_specs, standby_paths, path_registry, |local, remote| {
+        conn.get_path(local, remote).is_ok_and(|path| {
+            path.state() == tquic::PathState::Validated && !path.is_abandoned()
         })
-        .filter_map(|(local, _)| registry.carrier_for_local(*local))
-        .collect();
-    if !active_carriers.is_empty() {
-        return aggregate_stream_aqm(&active_carriers);
-    }
-    let fallback_carriers: Vec<Arc<GovernedCarrier>> = path_specs
-        .iter()
-        .filter(|spec| {
-            conn.get_path(spec.0, spec.1)
-                .is_ok_and(|path| path.state() == tquic::PathState::Validated)
-        })
-        .filter_map(|(local, _)| registry.carrier_for_local(*local))
-        .collect();
-    if !fallback_carriers.is_empty() {
-        return aggregate_stream_aqm(&fallback_carriers).map(|(aqm, _)| (aqm, None));
-    }
-    let any_carriers: Vec<Arc<GovernedCarrier>> = path_specs
-        .iter()
-        .filter_map(|(local, _)| registry.carrier_for_local(*local))
-        .collect();
-    aggregate_stream_aqm(&any_carriers).map(|(aqm, _)| (aqm, None))
+    })
 }
 
 #[derive(Default)]
@@ -2172,6 +2186,7 @@ async fn drive(cfg: DriverCfg) -> anyhow::Result<()> {
     let next_wake: Rc<std::cell::Cell<Option<Instant>>> = Rc::new(std::cell::Cell::new(None));
     let mut cached_keepalive_due: Option<Instant> = None;
     let mut keepalive_dirty = true;
+    let mut keepalive_has_pending_paths = false;
     // OWD_AUTORATE_PLAN.md 1.1: the data plane's one-way delay probes; the
     // sender marks the packets that carry them.
     let owd_probes = Arc::new(owd::OwdProbes::new());
@@ -2375,7 +2390,13 @@ async fn drive(cfg: DriverCfg) -> anyhow::Result<()> {
                 if received == 0 {
                     break;
                 }
-                keepalive_dirty = true;
+                // Receiving packets on already-validated paths only pushes their
+                // keepalive deadline later, never earlier, so do not recompute
+                // per packet in steady state. Only re-check when a path is still
+                // pending validation so it enters the keepalive schedule promptly.
+                if keepalive_has_pending_paths {
+                    keepalive_dirty = true;
+                }
                 for ReceivedDatagram { payload: mut buf, info } in incoming_batch.drain(..) {
                     let from = info.src;
                     let local_dst = info.dst;
@@ -2861,6 +2882,7 @@ async fn drive(cfg: DriverCfg) -> anyhow::Result<()> {
                             &mut recv_tasks,
                             &mut pending_path_events,
                         )?;
+                        keepalive_dirty = true;
                     }
                 }
             }
@@ -2979,9 +3001,12 @@ async fn drive(cfg: DriverCfg) -> anyhow::Result<()> {
             && let Some(conn) = endpoint.conn_get_mut(ci)
         {
             let now = Instant::now();
-            if keepalive_dirty || cached_keepalive_due.is_none_or(|due| now >= due) {
+            if keepalive_dirty || cached_keepalive_due.is_some_and(|due| now >= due) {
                 let health = keepalive_idle_paths(conn, &path_specs, &mut keepalive_last_ping, now);
                 heartbeat_standby_paths(conn, &standby_paths, &mut heartbeat_last_ping, now);
+                keepalive_has_pending_paths = health
+                    .iter()
+                    .any(|(_, state)| matches!(state, PathHealth::Pending));
                 cached_keepalive_due = next_keepalive_due(
                     &health,
                     PATH_KEEPALIVE_INTERVAL,
@@ -3053,6 +3078,7 @@ async fn drive(cfg: DriverCfg) -> anyhow::Result<()> {
                     &mut recv_tasks,
                     &mut pending_path_events,
                 )?;
+                keepalive_dirty = true;
             }
         }
 
@@ -3063,6 +3089,7 @@ async fn drive(cfg: DriverCfg) -> anyhow::Result<()> {
                 DrvEvent::Established(idx) => {
                     tracing::info!(target: "mpq", is_server, idx, "mpquic event: Established");
                     conn_index.get_or_insert(idx);
+                    keepalive_dirty = true;
                     // MP_SQM_PLAN.md S2.10: a data-plane client may send only
                     // datagrams, so its server cannot wait for a stream.
                     if is_server
@@ -3640,6 +3667,7 @@ pub struct MpQuicTunnelConnector {
     /// `new_with_runtime`), which have no `GlobalCtx` in hand; every path
     /// then stays on `EgressStableId::Fallback` exactly as before.
     egress_inventory: Option<EgressInventory>,
+    netns: crate::egress::platform::MpNetNs,
 }
 
 impl MpQuicTunnelConnector {
@@ -3660,7 +3688,12 @@ impl MpQuicTunnelConnector {
             runtime: mp_runtime_config_from_env(),
             egress_quality,
             egress_inventory: None,
+            netns: crate::egress::platform::MpNetNs::default(),
         }
+    }
+
+    pub fn set_netns(&mut self, netns: crate::egress::platform::MpNetNs) {
+        self.netns = netns;
     }
 
     pub fn new_with_mp_config(
@@ -3750,16 +3783,21 @@ impl MpQuicTunnelConnector {
 
         // Bind one socket per requested path. v1: one subflow per selected NIC
         // (device-bound); otherwise a single OS-routed socket.
+        // Enter netns ONLY synchronously around socket bind so the thread-level
+        // `setns` guard is dropped before any `.await`.
         let path_specs = self.resolve_path_specs(remote);
         let mut socks = Vec::with_capacity(path_specs.len());
-        for (b, dev) in path_specs {
-            match bind_udp(b, dev) {
-                Ok(s) => socks.push(s),
-                // One unbindable egress (a stale/link-local interface addr or a
-                // NIC that just went down) must not sink the whole connection;
-                // skip it and keep the paths that did bind, like the TCP/UDP
-                // connectors do with their candidate bind addrs.
-                Err(e) => tracing::warn!(?e, bind = ?b, "mpquic: skip unbindable egress path"),
+        {
+            let _netns_guard = self.netns.guard();
+            for (b, dev) in path_specs {
+                match bind_udp(b, dev) {
+                    Ok(s) => socks.push(s),
+                    // One unbindable egress (a stale/link-local interface addr or a
+                    // NIC that just went down) must not sink the whole connection;
+                    // skip it and keep the paths that did bind, like the TCP/UDP
+                    // connectors do with their candidate bind addrs.
+                    Err(e) => tracing::warn!(?e, bind = ?b, "mpquic: skip unbindable egress path"),
+                }
             }
         }
         if socks.is_empty() {
@@ -3879,6 +3917,7 @@ pub struct MpQuicTunnelListener {
     /// branch and `MpPathRegistry::rescope`). `None` for standalone/test
     /// construction; that path stays on `EgressStableId::Fallback`.
     egress_inventory: Option<EgressInventory>,
+    netns: crate::egress::platform::MpNetNs,
 }
 
 impl MpQuicTunnelListener {
@@ -3899,7 +3938,12 @@ impl MpQuicTunnelListener {
             runtime: mp_runtime_config_from_env(),
             egress_quality,
             egress_inventory: None,
+            netns: crate::egress::platform::MpNetNs::default(),
         }
+    }
+
+    pub fn set_netns(&mut self, netns: crate::egress::platform::MpNetNs) {
+        self.netns = netns;
     }
 
     pub fn new_with_mp_config(
@@ -3928,7 +3972,11 @@ impl MpQuicTunnelListener {
         let bind: SocketAddr = resolve_socket_addr(&self.addr, IpVersion::Both).await?;
         // The server listens on a fixed address; device binding is only for the
         // connector's per-path egress selection, so keep it disabled here.
-        let (local_addr, std_sock) = bind_udp(bind, BindDev::Disabled)?;
+        // Enter netns ONLY synchronously around socket bind (never across `.await`).
+        let (local_addr, std_sock) = {
+            let _netns_guard = self.netns.guard();
+            bind_udp(bind, BindDev::Disabled)?
+        };
         self.local_addr = Some(local_addr);
         self.addr.set_port(Some(local_addr.port())).ok();
         // Hold the bound socket here rather than moving it straight into the
@@ -6459,6 +6507,52 @@ mod tests {
         assert_eq!(multi_aqm.rate_bytes_per_sec, 400_000);
         assert_eq!(multi_aqm.mtu, 1280);
         assert!(multi_drop.is_none());
+
+        // `select_stream_aqm_carriers` must skip abandoned/unvalidated paths even
+        // when all validated paths are standby, and only fall back to primary
+        // when zero validated non-abandoned paths exist.
+        let local_a: SocketAddr = "127.0.0.1:41001".parse().unwrap();
+        let local_b: SocketAddr = "127.0.0.1:41003".parse().unwrap();
+        let remote: SocketAddr = "127.0.0.2:41999".parse().unwrap();
+        let mut reg = MpPathRegistry::new(manager.clone());
+        reg.register(
+            Arc::new(DummyMtuCarrier { addr: local_a, mtu: 1400 }),
+            remote,
+            Some(scope_a.clone()),
+            None,
+        )
+        .unwrap();
+        reg.register(
+            Arc::new(DummyMtuCarrier { addr: local_b, mtu: 1280 }),
+            remote,
+            Some(scope_b.clone()),
+            None,
+        )
+        .unwrap();
+        let reg = RwLock::new(reg);
+        let specs = [(local_a, remote), (local_b, remote)];
+
+        // Path B is abandoned/unvalidated -> only Path A (100 KB/s) counts.
+        let (only_usable_aqm, only_usable_drop) =
+            select_stream_aqm_carriers(&specs, &[], &reg, |l, _| l == local_a).unwrap();
+        assert_eq!(only_usable_aqm.rate_bytes_per_sec, 100_000);
+        assert!(only_usable_drop.is_some());
+
+        // Path A is validated+standby, Path B is abandoned -> fallback uses ONLY
+        // validated standby Path A (100 KB/s), NOT abandoned Path B (300 KB/s),
+        // and does not attribute drops to the standby NIC.
+        let (standby_aqm, standby_drop) =
+            select_stream_aqm_carriers(&specs, &[(local_a, remote)], &reg, |l, _| l == local_a)
+                .unwrap();
+        assert_eq!(standby_aqm.rate_bytes_per_sec, 100_000);
+        assert!(standby_drop.is_none());
+
+        // Zero usable paths (initial handshake): falls back to primary only (100 KB/s,
+        // NOT summing unvalidated Path B).
+        let (handshake_aqm, handshake_drop) =
+            select_stream_aqm_carriers(&specs, &[], &reg, |_, _| false).unwrap();
+        assert_eq!(handshake_aqm.rate_bytes_per_sec, 100_000);
+        assert!(handshake_drop.is_none());
     }
     /// A datagram carrier whose traffic can be switched off in both
     /// directions, to black-hole one path of a session.
