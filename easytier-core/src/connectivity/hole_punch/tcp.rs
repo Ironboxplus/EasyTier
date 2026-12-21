@@ -56,8 +56,8 @@ use crate::{
         mp::{
             mp_path::CarrierKind,
             mp_session::{
-                MpInFlightPunchAction, MpPunchInFlight, MpPunchProgress,
-                in_flight_mp_punch_action_at, next_mp_punch_slot,
+                MpPunchInFlight, MpPunchProgress, next_mp_punch_slot,
+                should_continue_in_flight_mp_punch_at,
             },
             tcp_hole_punch_transport::{
                 FinishOutcome as MpTcpFinishOutcome, TcpPunchRole, attach_new_tunnel,
@@ -928,11 +928,11 @@ where
     }
 
     #[cfg(feature = "mpquic")]
-    async fn mp_in_flight_action(
+    async fn should_continue_mp_punch(
         &self,
         peer_mgr: &PeerManagerCore,
         peer_id: PeerId,
-    ) -> MpInFlightPunchAction {
+    ) -> bool {
         let flags = peer_mgr.get_global_ctx().flags();
         let mp = flags
             .mp
@@ -947,7 +947,7 @@ where
             .get_mp_session_manager()
             .punch_wan_summary(peer_id, CarrierKind::FakeTcpPunch)
             .await;
-        in_flight_mp_punch_action_at(
+        should_continue_in_flight_mp_punch_at(
             provider_enabled,
             &summary,
             crate::config::mp::effective_mp_punch_attempts(&mp),
@@ -967,12 +967,9 @@ where
             #[cfg(feature = "mpquic")]
             if mp
                 && let Some(peer_mgr) = self.peer_mgr.as_ref()
+                && !self.should_continue_mp_punch(peer_mgr, dst_peer_id).await
             {
-                match self.mp_in_flight_action(peer_mgr, dst_peer_id).await {
-                    MpInFlightPunchAction::Stop => break,
-                    MpInFlightPunchAction::Wait => continue,
-                    MpInFlightPunchAction::Punch => {}
-                }
+                break;
             }
             if self.do_punch_as_initiator(dst_peer_id).await.is_ok() {
                 break;

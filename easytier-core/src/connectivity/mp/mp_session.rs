@@ -744,37 +744,33 @@ pub(crate) fn next_mp_punch_slot_at(
     Some(summary.live as u32)
 }
 
-/// What an already-running MP punch task should do before starting another
-/// retry attempt. Checked at the top of each retry iteration (never
-/// mid-handshake) so `MpPunchInFlight` still protects an active carrier handoff
-/// while allowing a task launched before `udp-direct` or a peer-initiated punch
-/// settled to exit once target WANs are covered or the provider is disabled.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MpInFlightPunchAction {
-    Stop,
-    Wait,
-    Punch,
-}
-
-pub(crate) fn in_flight_mp_punch_action_at(
+/// Whether an already-running MP punch task should start another retry attempt.
+/// Checked at the top of each retry iteration (and before acquiring/using the
+/// symmetric punch burst, never mid-handshake) so `MpPunchInFlight` still
+/// protects an active carrier handoff while allowing a task launched before
+/// `udp-direct` or a peer-initiated punch settled to stop cleanly. Returning
+/// `false` when `summary.unobserved > 0` avoids pinning a task forever or
+/// inflating its backoff while `OBSERVED_ADDRESS` is pending; `next_mp_punch_slot_at`
+/// suppresses respawning until either the path reports a WAN or dies.
+pub(crate) fn should_continue_in_flight_mp_punch_at(
     provider_enabled: bool,
     summary: &PunchWanSummary,
     target: u32,
     now: std::time::Instant,
-) -> MpInFlightPunchAction {
+) -> bool {
     if !provider_enabled {
-        return MpInFlightPunchAction::Stop;
+        return false;
     }
     if summary.held_until.is_some_and(|until| now < until) {
-        return MpInFlightPunchAction::Stop;
+        return false;
     }
     if summary.wans.len() as u32 >= target {
-        return MpInFlightPunchAction::Stop;
+        return false;
     }
     if summary.unobserved > 0 {
-        return MpInFlightPunchAction::Wait;
+        return false;
     }
-    MpInFlightPunchAction::Punch
+    true
 }
 
 /// What the last path selection of a session chose and set (see
@@ -5949,35 +5945,26 @@ mod tests {
     }
 
     #[test]
-    fn in_flight_mp_punch_action_stops_when_covered_or_disabled_and_waits_for_observed_addr() {
+    fn in_flight_mp_punch_stops_when_covered_disabled_held_or_unobserved() {
         let now = std::time::Instant::now();
         let empty = PunchWanSummary::default();
-        assert_eq!(
-            in_flight_mp_punch_action_at(true, &empty, 1, now),
-            MpInFlightPunchAction::Punch
-        );
-        assert_eq!(
-            in_flight_mp_punch_action_at(false, &empty, 1, now),
-            MpInFlightPunchAction::Stop
-        );
+        assert!(should_continue_in_flight_mp_punch_at(true, &empty, 1, now));
+        assert!(!should_continue_in_flight_mp_punch_at(false, &empty, 1, now));
 
         let held = PunchWanSummary {
-            held_until: Some(now + Duration::from_secs(30)),
+            held_until: Some(now + std::time::Duration::from_secs(30)),
             ..PunchWanSummary::default()
         };
-        assert_eq!(
-            in_flight_mp_punch_action_at(true, &held, 1, now),
-            MpInFlightPunchAction::Stop
-        );
+        assert!(!should_continue_in_flight_mp_punch_at(true, &held, 1, now));
 
         let unobserved = PunchWanSummary {
             live: 1,
             unobserved: 1,
             ..PunchWanSummary::default()
         };
-        assert_eq!(
-            in_flight_mp_punch_action_at(true, &unobserved, 1, now),
-            MpInFlightPunchAction::Wait
+        assert!(
+            !should_continue_in_flight_mp_punch_at(true, &unobserved, 1, now),
+            "pending OBSERVED_ADDRESS must release the in-flight task instead of pinning it"
         );
 
         let mut covered = PunchWanSummary {
@@ -5985,14 +5972,8 @@ mod tests {
             ..PunchWanSummary::default()
         };
         covered.wans.insert("192.168.6.123".parse().unwrap());
-        assert_eq!(
-            in_flight_mp_punch_action_at(true, &covered, 1, now),
-            MpInFlightPunchAction::Stop
-        );
-        assert_eq!(
-            in_flight_mp_punch_action_at(true, &covered, 2, now),
-            MpInFlightPunchAction::Punch
-        );
+        assert!(!should_continue_in_flight_mp_punch_at(true, &covered, 1, now));
+        assert!(should_continue_in_flight_mp_punch_at(true, &covered, 2, now));
     }
 
     /// S-I26: whether another punch is due looks at the direct paths to the

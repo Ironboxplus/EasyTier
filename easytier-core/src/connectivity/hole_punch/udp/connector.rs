@@ -79,6 +79,36 @@ impl UdpHolePunchBlacklist {
 }
 
 #[cfg(feature = "mpquic")]
+const MP_SYMMETRIC_PEER_STAGGER_MS: u64 = 3500;
+
+/// When two Symmetric MP peers both initiate `sym_to_cone`, both share one
+/// `UdpSymPunchLock` between client and server. Staggering the higher peer ID
+/// breaks phase-lock so the lower peer ID finishes first (or lets `udp-direct`
+/// cover the WAN so the higher peer ID exits without ever opening 84 sockets).
+#[cfg(feature = "mpquic")]
+fn mp_sym_initial_stagger_ms(
+    my_peer_id: PeerId,
+    dst_peer_id: PeerId,
+    my_nat_type: UdpNatType,
+    dst_nat_type: UdpNatType,
+) -> u64 {
+    if my_nat_type.is_sym() && dst_nat_type.is_sym() && my_peer_id > dst_peer_id {
+        MP_SYMMETRIC_PEER_STAGGER_MS
+    } else {
+        0
+    }
+}
+
+#[cfg(feature = "mpquic")]
+async fn sleep_mp_retry_jitter() {
+    let jitter_ms = rand::random::<u64>() % 500;
+    if jitter_ms > 0 {
+        crate::foundation::time::sleep(crate::foundation::time::Duration::from_millis(jitter_ms))
+            .await;
+    }
+}
+
+#[cfg(feature = "mpquic")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MpConePreflightAction {
     Done,
@@ -255,11 +285,11 @@ where
     }
 
     #[cfg(feature = "mpquic")]
-    async fn mp_in_flight_action(
+    async fn should_continue_mp_punch(
         &self,
         peer_mgr: &crate::peers::peer_manager::PeerManagerCore,
         peer_id: PeerId,
-    ) -> crate::connectivity::mp::mp_session::MpInFlightPunchAction {
+    ) -> bool {
         let flags = peer_mgr.get_global_ctx().flags();
         let mp = flags
             .mp
@@ -271,7 +301,7 @@ where
             .get_mp_session_manager()
             .punch_wan_summary(peer_id, crate::connectivity::mp::mp_path::CarrierKind::UdpPunch)
             .await;
-        crate::connectivity::mp::mp_session::in_flight_mp_punch_action_at(
+        crate::connectivity::mp::mp_session::should_continue_in_flight_mp_punch_at(
             provider_enabled,
             &summary,
             crate::config::mp::effective_mp_punch_attempts(&mp),
@@ -373,14 +403,12 @@ where
             #[cfg(feature = "mpquic")]
             if task_info.mp {
                 if let Some(peer_mgr) = self.peer_mgr.as_ref() {
-                    match self.mp_in_flight_action(peer_mgr, task_info.dst_peer_id).await {
-                        crate::connectivity::mp::mp_session::MpInFlightPunchAction::Stop => break,
-                        crate::connectivity::mp::mp_session::MpInFlightPunchAction::Wait => {
-                            continue;
-                        }
-                        crate::connectivity::mp::mp_session::MpInFlightPunchAction::Punch => {}
+                    if !self
+                        .should_continue_mp_punch(peer_mgr, task_info.dst_peer_id)
+                        .await
+                    {
+                        break;
                     }
-                    let has_link_conn = Self::peer_has_link_conn(peer_mgr, task_info.dst_peer_id);
                     let outcome = super::mp::punch_mp_cone_to_cone(
                         peer_mgr,
                         &self.runtime,
@@ -388,6 +416,7 @@ where
                         task_info.dst_peer_id,
                     )
                     .await;
+                    let has_link_conn = Self::peer_has_link_conn(peer_mgr, task_info.dst_peer_id);
                     match resolve_mp_punch_outcome(outcome, has_link_conn, "MP cone") {
                         MpPunchStepAction::Done => break,
                         MpPunchStepAction::BlacklistAndStop => {
@@ -426,9 +455,15 @@ where
             BackOff::new(vec![1000, 1000, 2000, 4000, 4000, 8000, 8000, 16000, 64000]);
         let mut round = 0;
         let mut port_idx: usize = rand::random();
+        #[cfg(feature = "mpquic")]
+        let mut first_mp_attempt = true;
 
         loop {
             backoff.sleep_for_next_backoff().await;
+            #[cfg(feature = "mpquic")]
+            if task_info.mp && !first_mp_attempt {
+                sleep_mp_retry_jitter().await;
+            }
 
             if self.should_skip_blacklisted(task_info.dst_peer_id) {
                 break;
@@ -437,12 +472,32 @@ where
             #[cfg(feature = "mpquic")]
             if task_info.mp {
                 if let Some(peer_mgr) = self.peer_mgr.as_ref() {
-                    match self.mp_in_flight_action(peer_mgr, task_info.dst_peer_id).await {
-                        crate::connectivity::mp::mp_session::MpInFlightPunchAction::Stop => break,
-                        crate::connectivity::mp::mp_session::MpInFlightPunchAction::Wait => {
-                            continue;
+                    if !self
+                        .should_continue_mp_punch(peer_mgr, task_info.dst_peer_id)
+                        .await
+                    {
+                        break;
+                    }
+                    if first_mp_attempt {
+                        first_mp_attempt = false;
+                        let stagger_ms = mp_sym_initial_stagger_ms(
+                            peer_mgr.my_peer_id(),
+                            task_info.dst_peer_id,
+                            task_info.my_nat_type,
+                            task_info.dst_nat_type,
+                        );
+                        if stagger_ms > 0 {
+                            crate::foundation::time::sleep(
+                                crate::foundation::time::Duration::from_millis(stagger_ms),
+                            )
+                            .await;
+                            if !self
+                                .should_continue_mp_punch(peer_mgr, task_info.dst_peer_id)
+                                .await
+                            {
+                                break;
+                            }
                         }
-                        crate::connectivity::mp::mp_session::MpInFlightPunchAction::Punch => {}
                     }
                 }
             }
@@ -451,8 +506,6 @@ where
                 #[cfg(feature = "mpquic")]
                 let run_legacy_cone = if task_info.mp {
                     if let Some(peer_mgr) = self.peer_mgr.as_ref() {
-                        let has_link_conn =
-                            Self::peer_has_link_conn(peer_mgr, task_info.dst_peer_id);
                         let outcome = super::mp::punch_mp_cone_to_cone(
                             peer_mgr,
                             &self.runtime,
@@ -460,6 +513,8 @@ where
                             task_info.dst_peer_id,
                         )
                         .await;
+                        let has_link_conn =
+                            Self::peer_has_link_conn(peer_mgr, task_info.dst_peer_id);
                         match resolve_mp_cone_preflight(outcome, has_link_conn) {
                             MpConePreflightAction::Done => break,
                             MpConePreflightAction::BlacklistAndStop => {
@@ -496,13 +551,27 @@ where
                 }
             }
 
+            #[cfg(feature = "mpquic")]
+            if task_info.mp
+                && let Some(peer_mgr) = self.peer_mgr.as_ref()
+                && !self
+                    .should_continue_mp_punch(peer_mgr, task_info.dst_peer_id)
+                    .await
+            {
+                break;
+            }
+
             let ret = {
                 let _lock = self.sym_punch_lock.lock().await;
                 #[cfg(feature = "mpquic")]
                 if task_info.mp {
                     if let Some(peer_mgr) = self.peer_mgr.as_ref() {
-                        let has_link_conn =
-                            Self::peer_has_link_conn(peer_mgr, task_info.dst_peer_id);
+                        if !self
+                            .should_continue_mp_punch(peer_mgr, task_info.dst_peer_id)
+                            .await
+                        {
+                            break;
+                        }
                         let mut port_idx_u32 = port_idx as u32;
                         let mp_ret = super::mp::punch_mp_sym_to_cone(
                             peer_mgr,
@@ -515,6 +584,8 @@ where
                         )
                         .await;
                         port_idx = port_idx_u32 as usize;
+                        let has_link_conn =
+                            Self::peer_has_link_conn(peer_mgr, task_info.dst_peer_id);
                         match resolve_mp_punch_outcome(mp_ret, has_link_conn, "MP sym_to_cone") {
                             MpPunchStepAction::Done => break,
                             MpPunchStepAction::BlacklistAndStop => {
@@ -556,33 +627,38 @@ where
     async fn both_easy_sym(self: Arc<Self>, task_info: UdpPunchTaskInfo) -> Result<(), Error> {
         let mut backoff =
             BackOff::new(vec![1000, 1000, 2000, 4000, 4000, 8000, 8000, 16000, 64000]);
+        #[cfg(feature = "mpquic")]
+        let mut first_mp_attempt = true;
 
         loop {
             backoff.sleep_for_next_backoff().await;
+            #[cfg(feature = "mpquic")]
+            if task_info.mp && !first_mp_attempt {
+                sleep_mp_retry_jitter().await;
+            }
+            #[cfg(feature = "mpquic")]
+            {
+                first_mp_attempt = false;
+            }
 
             if self.should_skip_blacklisted(task_info.dst_peer_id) {
                 break;
             }
 
             #[cfg(feature = "mpquic")]
-            if task_info.mp {
-                if let Some(peer_mgr) = self.peer_mgr.as_ref() {
-                    match self.mp_in_flight_action(peer_mgr, task_info.dst_peer_id).await {
-                        crate::connectivity::mp::mp_session::MpInFlightPunchAction::Stop => break,
-                        crate::connectivity::mp::mp_session::MpInFlightPunchAction::Wait => {
-                            continue;
-                        }
-                        crate::connectivity::mp::mp_session::MpInFlightPunchAction::Punch => {}
-                    }
-                }
+            if task_info.mp
+                && let Some(peer_mgr) = self.peer_mgr.as_ref()
+                && !self
+                    .should_continue_mp_punch(peer_mgr, task_info.dst_peer_id)
+                    .await
+            {
+                break;
             }
 
             if self.try_cone_before_sym.load(Ordering::Relaxed) {
                 #[cfg(feature = "mpquic")]
                 let run_legacy_cone = if task_info.mp {
                     if let Some(peer_mgr) = self.peer_mgr.as_ref() {
-                        let has_link_conn =
-                            Self::peer_has_link_conn(peer_mgr, task_info.dst_peer_id);
                         let outcome = super::mp::punch_mp_cone_to_cone(
                             peer_mgr,
                             &self.runtime,
@@ -590,6 +666,8 @@ where
                             task_info.dst_peer_id,
                         )
                         .await;
+                        let has_link_conn =
+                            Self::peer_has_link_conn(peer_mgr, task_info.dst_peer_id);
                         match resolve_mp_cone_preflight(outcome, has_link_conn) {
                             MpConePreflightAction::Done => break,
                             MpConePreflightAction::BlacklistAndStop => {
@@ -626,14 +704,28 @@ where
                 }
             }
 
+            #[cfg(feature = "mpquic")]
+            if task_info.mp
+                && let Some(peer_mgr) = self.peer_mgr.as_ref()
+                && !self
+                    .should_continue_mp_punch(peer_mgr, task_info.dst_peer_id)
+                    .await
+            {
+                break;
+            }
+
             let mut is_busy = false;
             let ret = {
                 let _lock = self.sym_punch_lock.lock().await;
                 #[cfg(feature = "mpquic")]
                 if task_info.mp {
                     if let Some(peer_mgr) = self.peer_mgr.as_ref() {
-                        let has_link_conn =
-                            Self::peer_has_link_conn(peer_mgr, task_info.dst_peer_id);
+                        if !self
+                            .should_continue_mp_punch(peer_mgr, task_info.dst_peer_id)
+                            .await
+                        {
+                            break;
+                        }
                         let mp_ret = super::mp::punch_mp_both_easy_sym(
                             peer_mgr,
                             &self.runtime,
@@ -643,6 +735,8 @@ where
                             task_info.dst_nat_type,
                         )
                         .await;
+                        let has_link_conn =
+                            Self::peer_has_link_conn(peer_mgr, task_info.dst_peer_id);
                         match resolve_mp_punch_outcome(mp_ret, has_link_conn, "MP both_easy_sym") {
                             MpPunchStepAction::Done => break,
                             MpPunchStepAction::BlacklistAndStop => {
@@ -1369,6 +1463,34 @@ mod tests {
             assert_eq!(
                 resolve_mp_punch_outcome(Err(anyhow::anyhow!("sym punch lock is busy")), true, "test"),
                 MpPunchStepAction::RetryAfterBackoff
+            );
+
+            assert_eq!(
+                super::super::mp_sym_initial_stagger_ms(
+                    10,
+                    20,
+                    UdpNatType::HardSymmetric(NatType::Symmetric),
+                    UdpNatType::HardSymmetric(NatType::Symmetric),
+                ),
+                0
+            );
+            assert!(
+                super::super::mp_sym_initial_stagger_ms(
+                    20,
+                    10,
+                    UdpNatType::HardSymmetric(NatType::Symmetric),
+                    UdpNatType::HardSymmetric(NatType::Symmetric),
+                ) > 0,
+                "higher peer ID must stagger symmetric-to-symmetric MP punch to avoid mutual lock contention"
+            );
+            assert_eq!(
+                super::super::mp_sym_initial_stagger_ms(
+                    20,
+                    10,
+                    UdpNatType::HardSymmetric(NatType::Symmetric),
+                    UdpNatType::Cone(NatType::PortRestricted),
+                ),
+                0
             );
         }
     }

@@ -53,6 +53,7 @@ const MAX_K1_FOR_RANDOM_HARD_SYM: u32 = 180;
 const UDP_ARRAY_SIZE_FOR_HARD_SYM: usize = 84;
 const UDP_ARRAY_SIZE_FOR_BOTH_EASY_SYM: usize = 25;
 const REMOTE_WAIT_TIME_MS: u64 = 5000;
+const MAX_MP_UDP_HOLE_PUNCH_LISTENERS: usize = 32;
 
 fn mp_alt_dest_addrs(
     dest_addr: SocketAddr,
@@ -386,6 +387,7 @@ where
         let locked = self.listeners.lock().await;
         locked
             .iter()
+            .rev()
             .find(|listener| listener.mapped_addr == *addr)
             .map(MpRawUdpListener::touch_and_clone)
     }
@@ -439,13 +441,31 @@ where
         };
 
         let now = Instant::now();
-        self.listeners.lock().await.push(MpRawUdpListener {
-            socket: raw_socket,
-            mapped_addr,
-            lifetime_guard,
-            last_select_time: AtomicCell::new(now),
-            last_active_time: AtomicCell::new(now),
-        });
+        {
+            let mut locked = self.listeners.lock().await;
+            locked.retain(|listener| {
+                listener.last_active_time.load().elapsed().as_secs() < 40
+                    || listener.last_select_time.load().elapsed().as_secs() < 30
+                    || Arc::strong_count(&listener.socket) > 1
+            });
+            while locked.len() >= MAX_MP_UDP_HOLE_PUNCH_LISTENERS {
+                if let Some(pos) = locked
+                    .iter()
+                    .position(|listener| Arc::strong_count(&listener.socket) == 1)
+                {
+                    locked.remove(pos);
+                } else {
+                    break;
+                }
+            }
+            locked.push(MpRawUdpListener {
+                socket: raw_socket,
+                mapped_addr,
+                lifetime_guard,
+                last_select_time: AtomicCell::new(now),
+                last_active_time: AtomicCell::new(now),
+            });
+        }
 
         let mp_alt_listener_ips = mp_alt_public_ips(&self.stun.get_stun_info().public_ip, mapped_addr);
 
@@ -1174,6 +1194,9 @@ where
         }
         Err(error) => return Err(anyhow::Error::from(error)),
     };
+    if !resp.mp_accepted {
+        return Ok(MpUdpPunchOutcome::FallbackLegacy);
+    }
     if resp.is_busy {
         return Ok(MpUdpPunchOutcome::NoMatch);
     }
