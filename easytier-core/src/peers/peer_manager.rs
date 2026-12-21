@@ -3688,8 +3688,9 @@ pub(crate) async fn send_msg_internal(
     #[cfg(not(feature = "mpquic"))]
     let direct_send_requires_non_mpquic = false;
     #[cfg(feature = "mpquic")]
-    let endpoint_mp_owns_routing =
-        !direct_send_requires_non_mpquic && peers.endpoint_mp_owns_routing(dst_peer_id);
+    let endpoint_mp_owns_routing = is_latency_first
+        && !direct_send_requires_non_mpquic
+        && peers.endpoint_mp_owns_routing(dst_peer_id);
     #[cfg(not(feature = "mpquic"))]
     let endpoint_mp_owns_routing = false;
     let latency_first_gateway = if is_latency_first && !endpoint_mp_owns_routing {

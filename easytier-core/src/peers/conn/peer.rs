@@ -5,6 +5,8 @@ use std::{
     },
     time::{Duration, Instant},
 };
+#[cfg(feature = "mpquic")]
+use std::sync::atomic::AtomicUsize;
 
 use arc_swap::ArcSwapOption;
 use crossbeam_utils::atomic::AtomicCell;
@@ -78,6 +80,8 @@ pub struct Peer {
 
     default_conn: Arc<ArcSwapOption<PeerConn>>,
     default_conn_update_lock: Arc<Mutex<()>>,
+    #[cfg(feature = "mpquic")]
+    mpquic_conn_count: Arc<AtomicUsize>,
     flow_bindings: Mutex<FlowBindings>,
     data_active: Arc<AtomicBool>,
     peer_identity_type: Arc<AtomicCell<Option<PeerIdentityType>>>,
@@ -101,6 +105,8 @@ impl Peer {
         let connection_binding_copy = connection_binding.clone();
         let default_conn = Arc::new(ArcSwapOption::empty());
         let default_conn_update_lock = Arc::new(Mutex::new(()));
+        #[cfg(feature = "mpquic")]
+        let mpquic_conn_count = Arc::new(AtomicUsize::new(0));
         let data_active = Arc::new(AtomicBool::new(false));
         let flow_bindings = Mutex::new(FlowBindings::default());
 
@@ -109,6 +115,8 @@ impl Peer {
         let context_copy = context.clone();
         let default_conn_copy = default_conn.clone();
         let default_conn_update_lock_copy = default_conn_update_lock.clone();
+        #[cfg(feature = "mpquic")]
+        let mpquic_conn_count_copy = mpquic_conn_count.clone();
         let close_event_listener = AbortOnDropHandle::new(tokio::spawn(
             async move {
                 loop {
@@ -128,6 +136,10 @@ impl Peer {
                                 let _update_guard = default_conn_update_lock_copy.lock();
                                 let removed_conn = conns_copy.remove(&ret);
                                 if let Some((_, conn)) = removed_conn.as_ref() {
+                                    #[cfg(feature = "mpquic")]
+                                    if conn.is_mpquic() {
+                                        mpquic_conn_count_copy.fetch_sub(1, Ordering::Release);
+                                    }
                                     let cached_conn = default_conn_copy.load();
                                     if cached_conn
                                         .as_ref()
@@ -194,6 +206,8 @@ impl Peer {
             shutdown_notifier,
             default_conn,
             default_conn_update_lock,
+            #[cfg(feature = "mpquic")]
+            mpquic_conn_count,
             flow_bindings,
             data_active,
             peer_identity_type,
@@ -240,13 +254,24 @@ impl Peer {
         conn.start_pingpong();
         #[cfg(feature = "mpquic")]
         let is_mpquic = conn.is_mpquic();
-        self.conns.insert(conn.get_conn_id(), Arc::new(conn));
-        // `select_conn` prefers a live MPQUIC conn, but only when picking
-        // afresh: clear any cached native default right away instead of
-        // letting it carry data until the 5 s periodic reset.
-        #[cfg(feature = "mpquic")]
-        if is_mpquic {
-            self.default_conn.store(None);
+        {
+            let _update_guard = self.default_conn_update_lock.lock();
+            let prev = self.conns.insert(conn.get_conn_id(), Arc::new(conn));
+            // `select_conn` prefers a live MPQUIC conn, but only when picking
+            // afresh: clear any cached native default right away instead of
+            // letting it carry data until the 5 s periodic reset.
+            #[cfg(feature = "mpquic")]
+            {
+                if is_mpquic {
+                    self.mpquic_conn_count.fetch_add(1, Ordering::Release);
+                    self.default_conn.store(None);
+                }
+                if prev.is_some_and(|old| old.is_mpquic()) {
+                    self.mpquic_conn_count.fetch_sub(1, Ordering::Release);
+                }
+            }
+            #[cfg(not(feature = "mpquic"))]
+            let _ = prev;
         }
 
         let close_event_sender = self.close_event_sender.clone();
@@ -289,6 +314,9 @@ impl Peer {
 
     #[cfg(feature = "mpquic")]
     pub(crate) fn has_answering_mpquic_conn(&self) -> bool {
+        if self.mpquic_conn_count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
         self.conns.iter().any(|entry| {
             let conn = entry.value();
             !conn.is_closed() && conn.is_mpquic() && !conn.is_unresponsive()
@@ -989,7 +1017,15 @@ mod tests {
         .unwrap();
         let (packet, _) = envelope.into_parts();
         assert_eq!(packet.payload(), b"mp-relay");
-        assert!(mp_rx.try_recv().is_err(), "relay datagram must never enter MPQUIC");
+        assert!(
+            crate::foundation::time::timeout(
+                Duration::from_millis(50),
+                recv_packet_envelope_from_chan(&mut mp_rx),
+            )
+            .await
+            .is_err(),
+            "relay datagram must never enter MPQUIC"
+        );
 
         // When only an MPQUIC conn exists, try_send_msg returns the packet unsent
         // so callers can fall back to a non-MPQUIC gateway or reject on p2p_only.

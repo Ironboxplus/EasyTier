@@ -623,6 +623,14 @@ pub(crate) trait PeerContext: Send + Sync {
         self.packet_policy().disable_relay_data
     }
 
+    #[cfg(feature = "mpquic")]
+    fn mp_owns_overlay_routing(&self) -> bool {
+        self.flags()
+            .mp
+            .as_ref()
+            .is_some_and(|mp| mp.enabled && mp.disable_overlay_weighted_routing)
+    }
+
     fn secure_mode(&self) -> Option<SecureModeConfig> {
         None
     }
@@ -853,6 +861,18 @@ impl PeerContext for CorePeerContext {
     fn packet_policy(&self) -> PeerPacketPolicy {
         self.config
             .with_snapshot(|snapshot| PeerPacketPolicy::from_flags(&snapshot.peer.flags))
+    }
+
+    #[cfg(feature = "mpquic")]
+    fn mp_owns_overlay_routing(&self) -> bool {
+        self.config.with_snapshot(|snapshot| {
+            snapshot
+                .peer
+                .flags
+                .mp
+                .as_ref()
+                .is_some_and(|mp| mp.enabled && mp.disable_overlay_weighted_routing)
+        })
     }
 
     fn host_routing_policy(&self) -> HostRoutingPolicy {

@@ -113,8 +113,8 @@ async fn sleep_mp_retry_jitter() {
 enum MpConePreflightAction {
     Done,
     BlacklistAndStop,
+    StopDeclined,
     ProceedToSym,
-    RetryAfterBackoff,
     FallbackLegacy,
 }
 
@@ -131,7 +131,7 @@ fn resolve_mp_cone_preflight(
         Ok(super::mp::MpUdpPunchOutcome::NoMatch) => MpConePreflightAction::ProceedToSym,
         Ok(super::mp::MpUdpPunchOutcome::FallbackLegacy) => {
             if has_link_conn {
-                MpConePreflightAction::RetryAfterBackoff
+                MpConePreflightAction::StopDeclined
             } else {
                 MpConePreflightAction::FallbackLegacy
             }
@@ -148,6 +148,7 @@ fn resolve_mp_cone_preflight(
 enum MpPunchStepAction {
     Done,
     BlacklistAndStop,
+    StopDeclined,
     AdvanceRoundAndRetry,
     RetryAfterBackoff,
     FallbackLegacy,
@@ -165,7 +166,7 @@ fn resolve_mp_punch_outcome(
         Ok(super::mp::MpUdpPunchOutcome::NoMatch) => MpPunchStepAction::AdvanceRoundAndRetry,
         Ok(super::mp::MpUdpPunchOutcome::FallbackLegacy) => {
             if has_link_conn {
-                MpPunchStepAction::RetryAfterBackoff
+                MpPunchStepAction::StopDeclined
             } else {
                 MpPunchStepAction::FallbackLegacy
             }
@@ -455,6 +456,13 @@ where
                             self.blacklist.insert(task_info.dst_peer_id);
                             break;
                         }
+                        MpPunchStepAction::StopDeclined => {
+                            peer_mgr.get_mp_session_manager().note_mp_punch_declined(
+                                task_info.dst_peer_id,
+                                crate::connectivity::mp::mp_path::CarrierKind::UdpPunch,
+                            );
+                            break;
+                        }
                         MpPunchStepAction::AdvanceRoundAndRetry
                         | MpPunchStepAction::RetryAfterBackoff => continue,
                         MpPunchStepAction::FallbackLegacy => {
@@ -577,8 +585,14 @@ where
                                 self.blacklist.insert(task_info.dst_peer_id);
                                 break;
                             }
+                            MpConePreflightAction::StopDeclined => {
+                                peer_mgr.get_mp_session_manager().note_mp_punch_declined(
+                                    task_info.dst_peer_id,
+                                    crate::connectivity::mp::mp_path::CarrierKind::UdpPunch,
+                                );
+                                break;
+                            }
                             MpConePreflightAction::ProceedToSym => false,
-                            MpConePreflightAction::RetryAfterBackoff => continue,
                             MpConePreflightAction::FallbackLegacy => {
                                 mp_declined = true;
                                 true
@@ -650,6 +664,13 @@ where
                             MpPunchStepAction::Done => break,
                             MpPunchStepAction::BlacklistAndStop => {
                                 self.blacklist.insert(task_info.dst_peer_id);
+                                break;
+                            }
+                            MpPunchStepAction::StopDeclined => {
+                                peer_mgr.get_mp_session_manager().note_mp_punch_declined(
+                                    task_info.dst_peer_id,
+                                    crate::connectivity::mp::mp_path::CarrierKind::UdpPunch,
+                                );
                                 break;
                             }
                             MpPunchStepAction::AdvanceRoundAndRetry => {
@@ -749,8 +770,14 @@ where
                                 self.blacklist.insert(task_info.dst_peer_id);
                                 break;
                             }
+                            MpConePreflightAction::StopDeclined => {
+                                peer_mgr.get_mp_session_manager().note_mp_punch_declined(
+                                    task_info.dst_peer_id,
+                                    crate::connectivity::mp::mp_path::CarrierKind::UdpPunch,
+                                );
+                                break;
+                            }
                             MpConePreflightAction::ProceedToSym => false,
-                            MpConePreflightAction::RetryAfterBackoff => continue,
                             MpConePreflightAction::FallbackLegacy => {
                                 mp_declined = true;
                                 true
@@ -794,6 +821,8 @@ where
             }
 
             let mut is_busy = false;
+            #[cfg(feature = "mpquic")]
+            let mut wait_after_mp_decline = false;
             let ret = {
                 let _lock = self.sym_punch_lock.lock().await;
                 #[cfg(feature = "mpquic")]
@@ -822,31 +851,53 @@ where
                                 self.blacklist.insert(task_info.dst_peer_id);
                                 break;
                             }
+                            MpPunchStepAction::StopDeclined => {
+                                peer_mgr.get_mp_session_manager().note_mp_punch_declined(
+                                    task_info.dst_peer_id,
+                                    crate::connectivity::mp::mp_path::CarrierKind::UdpPunch,
+                                );
+                                break;
+                            }
                             MpPunchStepAction::AdvanceRoundAndRetry
                             | MpPunchStepAction::RetryAfterBackoff => continue,
                             MpPunchStepAction::FallbackLegacy => {
                                 // Peer declined MP on SendPunchPacketBothEasySym, which already
                                 // started its native 5 s spray on the server. Mark MP declined
-                                // and wait for that 5 s spray window to finish before calling
-                                // native both_easy_sym so we do not collide (`is_busy`).
+                                // and exit the lock scope so `sym_punch_lock` is released before
+                                // sleeping 5 s to clear the remote spray window (`is_busy`).
                                 mp_declined = true;
-                                crate::foundation::time::sleep(
-                                    crate::foundation::time::Duration::from_millis(5000),
-                                )
-                                .await;
-                                continue;
+                                wait_after_mp_decline = true;
                             }
                         }
                     }
                 }
-                self.both_easy_sym_client
-                    .do_hole_punching(
-                        task_info.dst_peer_id,
-                        task_info.my_nat_type,
-                        task_info.dst_nat_type,
-                        &mut is_busy,
+                #[cfg(feature = "mpquic")]
+                let should_run_legacy = !wait_after_mp_decline;
+                #[cfg(not(feature = "mpquic"))]
+                let should_run_legacy = true;
+                if should_run_legacy {
+                    Some(
+                        self.both_easy_sym_client
+                            .do_hole_punching(
+                                task_info.dst_peer_id,
+                                task_info.my_nat_type,
+                                task_info.dst_nat_type,
+                                &mut is_busy,
+                            )
+                            .await,
                     )
-                    .await
+                } else {
+                    None
+                }
+            };
+            #[cfg(feature = "mpquic")]
+            if wait_after_mp_decline {
+                crate::foundation::time::sleep(crate::foundation::time::Duration::from_millis(5000))
+                    .await;
+                continue;
+            }
+            let Some(ret) = ret else {
+                continue;
             };
             let ret = self.map_client_result(task_info.dst_peer_id, ret);
 
@@ -1519,7 +1570,7 @@ mod tests {
             );
             assert_eq!(
                 resolve_mp_cone_preflight(Ok(MpUdpPunchOutcome::FallbackLegacy), true),
-                MpConePreflightAction::RetryAfterBackoff
+                MpConePreflightAction::StopDeclined
             );
             assert_eq!(
                 resolve_mp_cone_preflight(Ok(MpUdpPunchOutcome::FallbackLegacy), false),
@@ -1544,7 +1595,7 @@ mod tests {
             );
             assert_eq!(
                 resolve_mp_punch_outcome(Ok(MpUdpPunchOutcome::FallbackLegacy), true, "test"),
-                MpPunchStepAction::RetryAfterBackoff
+                MpPunchStepAction::StopDeclined
             );
             assert_eq!(
                 resolve_mp_punch_outcome(Ok(MpUdpPunchOutcome::FallbackLegacy), false, "test"),

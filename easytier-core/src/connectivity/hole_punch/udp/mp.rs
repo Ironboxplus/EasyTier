@@ -449,9 +449,11 @@ where
                     || Arc::strong_count(&listener.socket) > 1
             });
             while locked.len() >= MAX_MP_UDP_HOLE_PUNCH_LISTENERS {
-                if let Some(pos) = locked
+                if let Some((pos, _)) = locked
                     .iter()
-                    .position(|listener| Arc::strong_count(&listener.socket) == 1)
+                    .enumerate()
+                    .filter(|(_, listener)| Arc::strong_count(&listener.socket) == 1)
+                    .min_by_key(|(_, listener)| listener.last_select_time.load())
                 {
                     locked.remove(pos);
                 } else {

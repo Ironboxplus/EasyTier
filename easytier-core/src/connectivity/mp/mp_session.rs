@@ -547,6 +547,7 @@ pub(crate) struct PunchWanSummary {
 /// of upstream EasyTier's own punch retries (`udp_hole_punch::BackOff`), run
 /// from a first wait of 5 s, doubling to 5 minutes.
 const PUNCH_DROP_BACKOFF_MS: [u64; 7] = [5_000, 10_000, 20_000, 40_000, 80_000, 160_000, 300_000];
+const PUNCH_DECLINED_BACKOFF_MS: [u64; 3] = [60_000, 120_000, 300_000];
 
 struct PunchDropBackoff {
     backoff: crate::connectivity::hole_punch::policy::BackOff,
@@ -1449,6 +1450,31 @@ impl MpSessionManager {
             ?kind,
             wait_ms = wait,
             "punched path dropped after validation without receiving anything, holding further punches"
+        );
+    }
+
+    /// The peer declined an MP punch RPC (`mp_accepted == false`), which is a
+    /// configuration-level refusal (e.g. MP or `udp-punch` disabled on the peer).
+    /// Record a per-peer cooldown in `punch_drops` so the running punch task can
+    /// exit and release its `MpPunchInFlight` slot without the spawner
+    /// immediately respawning it.
+    pub(crate) fn note_mp_punch_declined(&self, peer_id: PeerId, kind: CarrierKind) {
+        let mut entry = self
+            .punch_drops
+            .entry((peer_id, kind))
+            .or_insert_with(|| PunchDropBackoff {
+                backoff: crate::connectivity::hole_punch::policy::BackOff::new(
+                    PUNCH_DECLINED_BACKOFF_MS.to_vec(),
+                ),
+                held_until: Instant::now(),
+            });
+        let wait = entry.backoff.next_backoff().max(PUNCH_DECLINED_BACKOFF_MS[0]);
+        entry.held_until = Instant::now() + std::time::Duration::from_millis(wait);
+        tracing::info!(
+            peer_id,
+            ?kind,
+            wait_ms = wait,
+            "peer declined MP punch RPC; holding further MP punches and stopping in-flight task"
         );
     }
 
@@ -6138,6 +6164,41 @@ mod tests {
         }
         manager.apply_path_events(9, down(keys[2])).await;
         assert_eq!(held(&manager), Some(second), "an answered path adds no hold");
+    }
+
+    #[tokio::test]
+    async fn mp_punch_declined_sets_cooldown_and_stops_in_flight_and_respawn() {
+        let manager = MpSessionManager::new(test_egress_quality_manager());
+        let t0 = Instant::now();
+        manager.note_mp_punch_declined(42, CarrierKind::UdpPunch);
+        let summary1 = manager.punch_wan_summary(42, CarrierKind::UdpPunch).await;
+        let first_until = summary1
+            .held_until
+            .expect("declined MP punch must record a cooldown hold");
+        assert!(first_until >= t0 + std::time::Duration::from_secs(59));
+        assert!(
+            !should_continue_in_flight_mp_punch_at(true, &summary1, 1, t0),
+            "in-flight MP punch must stop while peer decline cooldown is active"
+        );
+        let mut progress = MpPunchProgress::default();
+        assert_eq!(
+            next_mp_punch_slot_at(&summary1, &mut progress, 1, t0),
+            None,
+            "spawner must not immediately respawn during peer decline cooldown"
+        );
+        assert_eq!(
+            next_mp_punch_slot_at(&summary1, &mut progress, 1, first_until),
+            Some(0),
+            "spawner may retry once the decline cooldown elapses"
+        );
+
+        manager.note_mp_punch_declined(42, CarrierKind::UdpPunch);
+        let summary2 = manager.punch_wan_summary(42, CarrierKind::UdpPunch).await;
+        let second_until = summary2.held_until.unwrap();
+        assert!(
+            second_until >= t0 + std::time::Duration::from_secs(119),
+            "repeated MP decline must escalate cooldown to 120 s"
+        );
     }
 
     /// MP_SQM_PLAN.md S2.14 dedupe: one punched path per (kind, WAN, remote
