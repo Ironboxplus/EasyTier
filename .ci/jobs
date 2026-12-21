@@ -1,1 +1,1 @@
-tquic test frontend windows-test-build blackbox:s47_mixed_fork_versions blackbox:s31_legacy blackbox:s50_slow_standby blackbox:s51_punch_other_carrier blackbox:s32_multi_egress blackbox:s32_dataplane
+windows linux android linux-web
