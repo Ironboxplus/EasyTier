@@ -138,7 +138,7 @@ fn resolve_mp_cone_preflight(
         }
         Err(err) => {
             tracing::info!(?err, "MP cone preflight hole punching failed");
-            MpConePreflightAction::RetryAfterBackoff
+            MpConePreflightAction::ProceedToSym
         }
     }
 }
@@ -285,6 +285,29 @@ where
     }
 
     #[cfg(feature = "mpquic")]
+    async fn mp_udp_punch_provider_active_and_unheld(
+        &self,
+        peer_mgr: &crate::peers::peer_manager::PeerManagerCore,
+        peer_id: PeerId,
+    ) -> bool {
+        let flags = peer_mgr.get_global_ctx().flags();
+        let mp = flags
+            .mp
+            .clone()
+            .unwrap_or_else(crate::config::mp::gen_default_mp_config);
+        if !mp.enabled || !mp.providers.iter().any(|provider| provider == "udp-punch") {
+            return false;
+        }
+        let summary = peer_mgr
+            .get_mp_session_manager()
+            .punch_wan_summary(peer_id, crate::connectivity::mp::mp_path::CarrierKind::UdpPunch)
+            .await;
+        !summary
+            .held_until
+            .is_some_and(|until| std::time::Instant::now() < until)
+    }
+
+    #[cfg(feature = "mpquic")]
     async fn should_continue_mp_punch(
         &self,
         peer_mgr: &crate::peers::peer_manager::PeerManagerCore,
@@ -392,6 +415,10 @@ where
     #[tracing::instrument(skip(self))]
     async fn cone_to_cone(self: Arc<Self>, task_info: UdpPunchTaskInfo) -> Result<(), Error> {
         let mut backoff = BackOff::new(vec![1000, 1000, 2000, 4000, 4000, 8000, 8000, 16000]);
+        #[cfg(feature = "mpquic")]
+        let mut mp_declined = false;
+        #[cfg(feature = "mpquic")]
+        let mut attempt: u32 = 0;
 
         loop {
             backoff.sleep_for_next_backoff().await;
@@ -401,14 +428,19 @@ where
             }
 
             #[cfg(feature = "mpquic")]
-            if task_info.mp {
+            if task_info.mp && !mp_declined {
                 if let Some(peer_mgr) = self.peer_mgr.as_ref() {
-                    if !self
-                        .should_continue_mp_punch(peer_mgr, task_info.dst_peer_id)
-                        .await
-                    {
+                    let keep_going = if attempt == 0 {
+                        self.mp_udp_punch_provider_active_and_unheld(peer_mgr, task_info.dst_peer_id)
+                            .await
+                    } else {
+                        self.should_continue_mp_punch(peer_mgr, task_info.dst_peer_id)
+                            .await
+                    };
+                    if !keep_going {
                         break;
                     }
+                    attempt = attempt.saturating_add(1);
                     let outcome = super::mp::punch_mp_cone_to_cone(
                         peer_mgr,
                         &self.runtime,
@@ -425,9 +457,21 @@ where
                         }
                         MpPunchStepAction::AdvanceRoundAndRetry
                         | MpPunchStepAction::RetryAfterBackoff => continue,
-                        MpPunchStepAction::FallbackLegacy => {}
+                        MpPunchStepAction::FallbackLegacy => {
+                            mp_declined = true;
+                        }
                     }
                 }
+            }
+            #[cfg(feature = "mpquic")]
+            if task_info.mp
+                && mp_declined
+                && self
+                    .peer_mgr
+                    .as_ref()
+                    .is_some_and(|peer_mgr| Self::peer_has_link_conn(peer_mgr, task_info.dst_peer_id))
+            {
+                continue;
             }
 
             let ret = punch_cone_to_cone(
@@ -457,6 +501,8 @@ where
         let mut port_idx: usize = rand::random();
         #[cfg(feature = "mpquic")]
         let mut first_mp_attempt = true;
+        #[cfg(feature = "mpquic")]
+        let mut mp_declined = false;
 
         loop {
             backoff.sleep_for_next_backoff().await;
@@ -470,7 +516,7 @@ where
             }
 
             #[cfg(feature = "mpquic")]
-            if task_info.mp {
+            if task_info.mp && !mp_declined {
                 if let Some(peer_mgr) = self.peer_mgr.as_ref() {
                     if !self
                         .should_continue_mp_punch(peer_mgr, task_info.dst_peer_id)
@@ -501,10 +547,20 @@ where
                     }
                 }
             }
+            #[cfg(feature = "mpquic")]
+            if task_info.mp
+                && mp_declined
+                && self
+                    .peer_mgr
+                    .as_ref()
+                    .is_some_and(|peer_mgr| Self::peer_has_link_conn(peer_mgr, task_info.dst_peer_id))
+            {
+                continue;
+            }
 
             if self.try_cone_before_sym.load(Ordering::Relaxed) {
                 #[cfg(feature = "mpquic")]
-                let run_legacy_cone = if task_info.mp {
+                let run_legacy_cone = if task_info.mp && !mp_declined {
                     if let Some(peer_mgr) = self.peer_mgr.as_ref() {
                         let outcome = super::mp::punch_mp_cone_to_cone(
                             peer_mgr,
@@ -523,7 +579,10 @@ where
                             }
                             MpConePreflightAction::ProceedToSym => false,
                             MpConePreflightAction::RetryAfterBackoff => continue,
-                            MpConePreflightAction::FallbackLegacy => true,
+                            MpConePreflightAction::FallbackLegacy => {
+                                mp_declined = true;
+                                true
+                            }
                         }
                     } else {
                         true
@@ -553,6 +612,7 @@ where
 
             #[cfg(feature = "mpquic")]
             if task_info.mp
+                && !mp_declined
                 && let Some(peer_mgr) = self.peer_mgr.as_ref()
                 && !self
                     .should_continue_mp_punch(peer_mgr, task_info.dst_peer_id)
@@ -564,7 +624,7 @@ where
             let ret = {
                 let _lock = self.sym_punch_lock.lock().await;
                 #[cfg(feature = "mpquic")]
-                if task_info.mp {
+                if task_info.mp && !mp_declined {
                     if let Some(peer_mgr) = self.peer_mgr.as_ref() {
                         if !self
                             .should_continue_mp_punch(peer_mgr, task_info.dst_peer_id)
@@ -597,7 +657,9 @@ where
                                 continue;
                             }
                             MpPunchStepAction::RetryAfterBackoff => continue,
-                            MpPunchStepAction::FallbackLegacy => {}
+                            MpPunchStepAction::FallbackLegacy => {
+                                mp_declined = true;
+                            }
                         }
                     }
                 }
@@ -629,6 +691,8 @@ where
             BackOff::new(vec![1000, 1000, 2000, 4000, 4000, 8000, 8000, 16000, 64000]);
         #[cfg(feature = "mpquic")]
         let mut first_mp_attempt = true;
+        #[cfg(feature = "mpquic")]
+        let mut mp_declined = false;
 
         loop {
             backoff.sleep_for_next_backoff().await;
@@ -647,6 +711,7 @@ where
 
             #[cfg(feature = "mpquic")]
             if task_info.mp
+                && !mp_declined
                 && let Some(peer_mgr) = self.peer_mgr.as_ref()
                 && !self
                     .should_continue_mp_punch(peer_mgr, task_info.dst_peer_id)
@@ -654,10 +719,20 @@ where
             {
                 break;
             }
+            #[cfg(feature = "mpquic")]
+            if task_info.mp
+                && mp_declined
+                && self
+                    .peer_mgr
+                    .as_ref()
+                    .is_some_and(|peer_mgr| Self::peer_has_link_conn(peer_mgr, task_info.dst_peer_id))
+            {
+                continue;
+            }
 
             if self.try_cone_before_sym.load(Ordering::Relaxed) {
                 #[cfg(feature = "mpquic")]
-                let run_legacy_cone = if task_info.mp {
+                let run_legacy_cone = if task_info.mp && !mp_declined {
                     if let Some(peer_mgr) = self.peer_mgr.as_ref() {
                         let outcome = super::mp::punch_mp_cone_to_cone(
                             peer_mgr,
@@ -676,7 +751,10 @@ where
                             }
                             MpConePreflightAction::ProceedToSym => false,
                             MpConePreflightAction::RetryAfterBackoff => continue,
-                            MpConePreflightAction::FallbackLegacy => true,
+                            MpConePreflightAction::FallbackLegacy => {
+                                mp_declined = true;
+                                true
+                            }
                         }
                     } else {
                         true
@@ -706,6 +784,7 @@ where
 
             #[cfg(feature = "mpquic")]
             if task_info.mp
+                && !mp_declined
                 && let Some(peer_mgr) = self.peer_mgr.as_ref()
                 && !self
                     .should_continue_mp_punch(peer_mgr, task_info.dst_peer_id)
@@ -718,7 +797,7 @@ where
             let ret = {
                 let _lock = self.sym_punch_lock.lock().await;
                 #[cfg(feature = "mpquic")]
-                if task_info.mp {
+                if task_info.mp && !mp_declined {
                     if let Some(peer_mgr) = self.peer_mgr.as_ref() {
                         if !self
                             .should_continue_mp_punch(peer_mgr, task_info.dst_peer_id)
@@ -745,7 +824,14 @@ where
                             }
                             MpPunchStepAction::AdvanceRoundAndRetry
                             | MpPunchStepAction::RetryAfterBackoff => continue,
-                            MpPunchStepAction::FallbackLegacy => {}
+                            MpPunchStepAction::FallbackLegacy => {
+                                // Peer declined MP on SendPunchPacketBothEasySym, which already
+                                // started its native 5 s spray on the server. Mark MP declined
+                                // and wait one backoff tick before calling native both_easy_sym
+                                // so we do not immediately collide with our own spray (`is_busy`).
+                                mp_declined = true;
+                                continue;
+                            }
                         }
                     }
                 }
@@ -1436,8 +1522,8 @@ mod tests {
                 MpConePreflightAction::FallbackLegacy
             );
             assert_eq!(
-                resolve_mp_cone_preflight(Err(anyhow::anyhow!("rpc timeout")), true),
-                MpConePreflightAction::RetryAfterBackoff
+                resolve_mp_cone_preflight(Err(anyhow::anyhow!("local stun timeout")), true),
+                MpConePreflightAction::ProceedToSym
             );
 
             assert_eq!(

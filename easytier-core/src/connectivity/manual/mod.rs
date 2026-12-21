@@ -731,7 +731,9 @@ async fn resolve_manual_endpoint(
         if !visited.insert(url.clone()) {
             anyhow::bail!("manual endpoint resolution cycle detected at {url}");
         }
-        if ManualTransport::from_url(&url).is_ok() {
+        if ManualTransport::from_url(&url).is_ok()
+            || (cfg!(feature = "mpquic") && url.scheme() == "mpquic")
+        {
             return Ok(ResolvedManualEndpoint {
                 url,
                 tunnel_prefixes,

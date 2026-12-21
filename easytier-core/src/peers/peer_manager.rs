@@ -1130,6 +1130,8 @@ impl PeerManagerCore {
             self_tx_counters.compress_tx_bytes_after.clone(),
             #[cfg(feature = "mpquic")]
             mp.mp_session_manager.clone(),
+            #[cfg(feature = "mpquic")]
+            nic_channel.clone(),
         );
 
         Self {
@@ -2545,6 +2547,8 @@ pub(crate) struct PeerOutboundPacketRouter {
     counters: PeerOutboundPacketRouterCounters,
     #[cfg(feature = "mpquic")]
     mp_session_manager: Arc<crate::connectivity::mp::mp_session::MpSessionManager>,
+    #[cfg(feature = "mpquic")]
+    nic_channel: HostPacketSender,
 }
 
 impl PeerOutboundPacketRouter {
@@ -2570,6 +2574,7 @@ impl PeerOutboundPacketRouter {
         compress_tx_bytes_after: CounterHandle,
         #[cfg(feature = "mpquic")]
         mp_session_manager: Arc<crate::connectivity::mp::mp_session::MpSessionManager>,
+        #[cfg(feature = "mpquic")] nic_channel: HostPacketSender,
     ) -> Self {
         let host_routing = context.host_routing_policy();
         Self {
@@ -2596,7 +2601,43 @@ impl PeerOutboundPacketRouter {
             },
             #[cfg(feature = "mpquic")]
             mp_session_manager,
+            #[cfg(feature = "mpquic")]
+            nic_channel,
         }
+    }
+
+    /// Answer an oversize datagram-class IP packet with local ICMP Packet Too
+    /// Big so the host TCP stack lowers its segment size via PMTU discovery.
+    #[cfg(feature = "mpquic")]
+    fn answer_with_packet_too_big(&self, peer_id: PeerId, msg: &ZCPacket) -> bool {
+        use crate::tunnel::mp_dataplane::{ClassMode, build_packet_too_big};
+        let Some(limit) = self.mp_session_manager.ptb_limit(peer_id) else {
+            return false;
+        };
+        let inner = msg.payload();
+        if inner.len() <= limit {
+            return false;
+        }
+        let Some(policy) = self.mp_session_manager.data_plane_hint() else {
+            return false;
+        };
+        if policy.mode_for(policy.classify_ip(inner).0) != ClassMode::Datagram {
+            return false;
+        }
+        let Some(ptb) = build_packet_too_big(inner, limit as u32) else {
+            return false;
+        };
+        let mut reply = ZCPacket::new_with_payload(&ptb);
+        reply.fill_peer_manager_hdr(self.my_peer_id, self.my_peer_id, PacketType::Data as u8);
+        if self
+            .nic_channel
+            .try_send(HostPacket::from_core_packet(reply))
+            .is_err()
+        {
+            return false;
+        }
+        self.mp_session_manager.note_ptb_sent(peer_id);
+        true
     }
 
     fn has_directly_connected_conn(&self, peer_id: PeerId) -> bool {
@@ -2927,6 +2968,13 @@ impl PeerOutboundPacketRouter {
 
         if dst_peers.is_empty() {
             tracing::info!("no peer id for ip: {}", ip_addr);
+            return Ok(());
+        }
+
+        #[cfg(feature = "mpquic")]
+        if let [peer_id] = dst_peers.as_slice()
+            && self.answer_with_packet_too_big(*peer_id, &msg)
+        {
             return Ok(());
         }
 
@@ -3634,7 +3682,17 @@ pub(crate) async fn send_msg_internal(
     let packet_type = msg.peer_manager_header().unwrap().packet_type;
     let msg_len = msg.batch_buf_len() as u64;
     let packet_count = msg.batch_len() as u64;
-    let latency_first_gateway = if is_latency_first {
+    #[cfg(feature = "mpquic")]
+    let direct_send_requires_non_mpquic =
+        super::peer_manager_mp::direct_send_requires_non_mpquic_carrier(packet_type);
+    #[cfg(not(feature = "mpquic"))]
+    let direct_send_requires_non_mpquic = false;
+    #[cfg(feature = "mpquic")]
+    let endpoint_mp_owns_routing =
+        !direct_send_requires_non_mpquic && peers.endpoint_mp_owns_routing(dst_peer_id);
+    #[cfg(not(feature = "mpquic"))]
+    let endpoint_mp_owns_routing = false;
+    let latency_first_gateway = if is_latency_first && !endpoint_mp_owns_routing {
         peers
             .get_gateway_peer_id(dst_peer_id, policy.clone())
             .await
@@ -3649,16 +3707,16 @@ pub(crate) async fn send_msg_internal(
             return relay_peer_map.send_msg(msg, dst_peer_id, policy).await;
         }
         #[cfg(feature = "mpquic")]
-        if msg.peer_manager_header().is_some_and(|hdr| {
-            super::peer_manager_mp::direct_send_requires_non_mpquic_carrier(hdr.packet_type)
-        }) {
+        if direct_send_requires_non_mpquic {
             if let Some(peer) = peers.get_peer_by_id(dst_peer_id)
                 && peer.has_live_non_mpquic_conns()
             {
                 return peer.send_msg_excluding_mpquic(msg).await;
             }
         }
-        let msg = if let Some(peer) = peers.get_peer_by_id(dst_peer_id) {
+        let msg = if !direct_send_requires_non_mpquic
+            && let Some(peer) = peers.get_peer_by_id(dst_peer_id)
+        {
             match peer.try_send_msg(msg).await? {
                 None => return Ok(()),
                 Some(_) if p2p_only => {
@@ -3673,7 +3731,11 @@ pub(crate) async fn send_msg_internal(
             peers.send_msg_directly(msg, dst_peer_id).await
         } else if foreign_network_client.has_next_hop(dst_peer_id) {
             foreign_network_client.send_msg(msg, dst_peer_id).await
-        } else if let Some(gateway) = peers.get_gateway_peer_id(dst_peer_id, policy.clone()).await {
+        } else if let Some(gateway) = peers
+            .get_gateway_peer_id(dst_peer_id, policy.clone())
+            .await
+            .filter(|gateway| !(direct_send_requires_non_mpquic && *gateway == dst_peer_id))
+        {
             if peers.has_peer(gateway) || foreign_network_client.has_next_hop(gateway) {
                 relay_peer_map.send_msg(msg, dst_peer_id, policy).await
             } else {

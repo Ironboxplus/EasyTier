@@ -160,6 +160,21 @@ impl PeerMap {
             .is_some_and(|peer| peer.has_direct_attached_conn())
     }
 
+    #[cfg(feature = "mpquic")]
+    pub(crate) fn endpoint_mp_owns_routing(&self, peer_id: PeerId) -> bool {
+        let mp = self
+            .context
+            .flags()
+            .mp
+            .clone()
+            .unwrap_or_else(crate::config::mp::gen_default_mp_config);
+        mp.enabled
+            && mp.disable_overlay_weighted_routing
+            && self
+                .get_peer_by_id(peer_id)
+                .is_some_and(|peer| peer.has_endpoint_mp_conn())
+    }
+
     pub(crate) fn is_self(&self, peer_id: PeerId) -> bool {
         peer_id == self.my_peer_id
     }

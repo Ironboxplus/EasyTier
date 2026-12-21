@@ -539,6 +539,12 @@ impl PeerConn {
         self.consecutive_missed_pings.load(Ordering::Relaxed) >= 3
     }
 
+    #[cfg(test)]
+    pub(super) fn set_unanswered_pings_for_test(&self, count: u32) {
+        self.consecutive_missed_pings
+            .store(count, Ordering::Relaxed);
+    }
+
     pub fn is_mpquic(&self) -> bool {
         self.tunnel_info
             .as_ref()

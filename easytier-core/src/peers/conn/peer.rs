@@ -38,17 +38,26 @@ type ConnMap = Arc<DashMap<PeerConnId, ArcPeerConn>>;
 
 fn conn_selection_key(conn: &PeerConn) -> (u8, u64) {
     let latency = conn.get_stats().latency_us;
+    #[cfg(feature = "mpquic")]
+    let live_mpquic = !conn.is_closed() && conn.is_mpquic();
+    #[cfg(not(feature = "mpquic"))]
+    let live_mpquic = false;
     (
         if conn.is_unresponsive() {
             // After 3 unanswered pings in a row, yield to any conn that still answers.
-            3
-        } else if latency > 0 {
+            4
+        } else if live_mpquic {
+            // Prefer a live answering MPQUIC conn over native tunnels so MP paths,
+            // SQM/CAKE, rate limits, and datagram plane are never bypassed by a
+            // lower-latency native tunnel to the same peer.
             0
+        } else if latency > 0 {
+            1
         } else if conn.is_hole_punched() {
             // Prefer regular connections until hole punching has a measured RTT.
-            2
+            3
         } else {
-            1
+            2
         },
         latency,
     )
@@ -229,7 +238,16 @@ impl Peer {
 
         conn.start_recv_loop(self.packet_recv_chan.clone()).await;
         conn.start_pingpong();
+        #[cfg(feature = "mpquic")]
+        let is_mpquic = conn.is_mpquic();
         self.conns.insert(conn.get_conn_id(), Arc::new(conn));
+        // `select_conn` prefers a live MPQUIC conn, but only when picking
+        // afresh: clear any cached native default right away instead of
+        // letting it carry data until the 5 s periodic reset.
+        #[cfg(feature = "mpquic")]
+        if is_mpquic {
+            self.default_conn.store(None);
+        }
 
         let close_event_sender = self.close_event_sender.clone();
         tokio::spawn(async move {
@@ -247,10 +265,48 @@ impl Peer {
         Ok(())
     }
 
+    fn has_answering_conn_besides(&self, conn_id: &PeerConnId) -> bool {
+        self.conns.iter().any(|entry| {
+            entry.key() != conn_id
+                && !entry.value().is_closed()
+                && !entry.value().is_unresponsive()
+        })
+    }
+
+    fn conn_is_usable_cached(&self, conn: &PeerConn) -> bool {
+        if conn.is_closed() {
+            return false;
+        }
+        if conn.is_unresponsive() && self.has_answering_conn_besides(&conn.get_conn_id()) {
+            return false;
+        }
+        #[cfg(feature = "mpquic")]
+        if !conn.is_mpquic() && self.has_answering_mpquic_conn() {
+            return false;
+        }
+        true
+    }
+
+    #[cfg(feature = "mpquic")]
+    fn has_answering_mpquic_conn(&self) -> bool {
+        self.conns.iter().any(|entry| {
+            let conn = entry.value();
+            !conn.is_closed() && conn.is_mpquic() && !conn.is_unresponsive()
+        })
+    }
+
+    #[cfg(feature = "mpquic")]
+    pub(crate) fn has_endpoint_mp_conn(&self) -> bool {
+        self.conns.iter().any(|entry| {
+            let conn = entry.value();
+            !conn.is_closed() && conn.is_mpquic()
+        })
+    }
+
     fn select_conn(&self) -> Option<ArcPeerConn> {
         let _update_guard = self.default_conn_update_lock.lock();
         if let Some(conn) = self.default_conn.load_full()
-            && !conn.is_closed()
+            && self.conn_is_usable_cached(&conn)
         {
             return Some(conn);
         }
@@ -271,6 +327,13 @@ impl Peer {
     }
 
     fn select_flow_conn(&self, flow_hash: FlowHash) -> Option<ArcPeerConn> {
+        // A live answering MPQUIC conn carries everything: native conns that
+        // held flows before MPQUIC came up hand them over at once so MP's
+        // paths, SQM/CAKE, rate limits, and datagrams govern all flows.
+        #[cfg(feature = "mpquic")]
+        if self.has_answering_mpquic_conn() {
+            return self.select_conn();
+        }
         let mut flows = self.flow_bindings.lock();
         let bucket = flows.bucket(flow_hash);
         if let Some(binding) = flows.buckets.get_mut(&bucket)
@@ -280,7 +343,7 @@ impl Peer {
                 .conns
                 .get(&binding.conn_id)
                 .map(|conn| conn.value().clone());
-            if let Some(conn) = bound.filter(|conn| !conn.is_closed()) {
+            if let Some(conn) = bound.filter(|conn| self.conn_is_usable_cached(conn)) {
                 binding.last_active = Instant::now();
                 drop(flows);
                 tracing::trace!(target: "easytier_core::flow", ?flow_hash, peer_id = self.peer_node_id,
@@ -324,7 +387,7 @@ impl Peer {
         }
         let default_conn = self.default_conn.load();
         if let Some(conn) = default_conn.as_ref()
-            && !conn.is_closed()
+            && self.conn_is_usable_cached(conn)
         {
             conn.send_msg(msg).await?;
             return Ok(None);
@@ -804,5 +867,87 @@ mod tests {
                 old
             );
         }
+    }
+
+    #[cfg(feature = "mpquic")]
+    struct TypedRingTunnel {
+        inner: Box<dyn crate::tunnel::Tunnel>,
+        tunnel_type: String,
+    }
+
+    #[cfg(feature = "mpquic")]
+    impl crate::tunnel::Tunnel for TypedRingTunnel {
+        fn split(&self) -> crate::tunnel::SplitTunnel {
+            self.inner.split()
+        }
+
+        fn info(&self) -> Option<crate::proto::common::TunnelInfo> {
+            let mut info = self.inner.info()?;
+            info.tunnel_type = self.tunnel_type.clone();
+            Some(info)
+        }
+    }
+
+    #[cfg(feature = "mpquic")]
+    async fn add_typed_connection(
+        peer: &Peer,
+        recv: PacketRecvChan,
+        tunnel_type: &str,
+        rtt: Option<u32>,
+    ) -> (PeerConnId, PeerConn) {
+        let (left, right) = create_ring_tunnel_pair();
+        let left: Box<dyn crate::tunnel::Tunnel> = Box::new(TypedRingTunnel {
+            inner: left,
+            tunnel_type: tunnel_type.to_owned(),
+        });
+        let right: Box<dyn crate::tunnel::Tunnel> = Box::new(TypedRingTunnel {
+            inner: right,
+            tunnel_type: tunnel_type.to_owned(),
+        });
+        let sessions = Arc::new(PeerSessionStore::new());
+        let context = Arc::new(NoopPeerContext::default());
+        let mut client = PeerConn::new(1, context.clone(), left, sessions.clone());
+        let mut server = PeerConn::new(2, context, right, sessions);
+        let (left, right) = tokio::join!(
+            client.do_handshake_as_client(),
+            server.do_handshake_as_server_ext(|_, _| Ok(())),
+        );
+        left.unwrap();
+        right.unwrap();
+        server.start_recv_loop(recv).await;
+        if let Some(rtt) = rtt {
+            client.record_latency_for_test(rtt);
+        }
+        let id = client.get_conn_id();
+        peer.add_peer_conn(client).await.unwrap();
+        (id, server)
+    }
+
+    #[cfg(feature = "mpquic")]
+    #[tokio::test]
+    async fn data_prefers_mpquic_conn_and_moves_bound_flows_and_yields_when_unresponsive() {
+        let peer = new_peer();
+        let (sender, _receiver) = create_packet_recv_chan();
+        let (tcp_id, _tcp_server) =
+            add_typed_connection(&peer, sender.clone(), "tcp", Some(1_000)).await;
+        let key = flow(3389);
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), tcp_id);
+        assert_eq!(peer.select_flow_conn(key).unwrap().get_conn_id(), tcp_id);
+
+        // Even with higher measured RTT, a live answering MPQUIC conn must
+        // take over immediately from both default_conn and flow_bindings.
+        let (mp_id, _mp_server) =
+            add_typed_connection(&peer, sender, "mpquic_udp_punch", Some(50_000)).await;
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), mp_id);
+        assert_eq!(peer.select_flow_conn(key).unwrap().get_conn_id(), mp_id);
+
+        // If MPQUIC stops answering pings, traffic immediately yields back to
+        // the answering native TCP connection.
+        peer.conns
+            .get(&mp_id)
+            .unwrap()
+            .set_unanswered_pings_for_test(3);
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), tcp_id);
+        assert_eq!(peer.select_flow_conn(key).unwrap().get_conn_id(), tcp_id);
     }
 }
