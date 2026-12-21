@@ -288,7 +288,7 @@ impl Peer {
     }
 
     #[cfg(feature = "mpquic")]
-    fn has_answering_mpquic_conn(&self) -> bool {
+    pub(crate) fn has_answering_mpquic_conn(&self) -> bool {
         self.conns.iter().any(|entry| {
             let conn = entry.value();
             !conn.is_closed() && conn.is_mpquic() && !conn.is_unresponsive()
@@ -297,10 +297,7 @@ impl Peer {
 
     #[cfg(feature = "mpquic")]
     pub(crate) fn has_endpoint_mp_conn(&self) -> bool {
-        self.conns.iter().any(|entry| {
-            let conn = entry.value();
-            !conn.is_closed() && conn.is_mpquic()
-        })
+        self.has_answering_mpquic_conn()
     }
 
     fn select_conn(&self) -> Option<ArcPeerConn> {
@@ -377,6 +374,22 @@ impl Peer {
     pub(crate) async fn try_send_msg(&self, msg: ZCPacket) -> Result<Option<ZCPacket>, Error> {
         if crate::peers::traffic_metrics::data_packet_payload_len(&msg).is_some() {
             self.data_active.store(true, Ordering::Relaxed);
+        }
+        #[cfg(feature = "mpquic")]
+        if msg.peer_manager_header().is_some_and(|hdr| {
+            crate::peers::peer_manager_mp::direct_send_requires_non_mpquic_carrier(hdr.packet_type)
+        }) {
+            let Some(conn) = self
+                .conns
+                .iter()
+                .filter(|entry| !entry.value().is_closed() && !entry.value().is_mpquic())
+                .min_by_key(|entry| conn_selection_key(entry.value()))
+                .map(|entry| entry.value().clone())
+            else {
+                return Ok(Some(msg));
+            };
+            conn.send_msg(msg).await?;
+            return Ok(None);
         }
         if let Some(key) = msg.flow_hash {
             let Some(conn) = self.select_flow_conn(key) else {
@@ -947,7 +960,45 @@ mod tests {
             .get(&mp_id)
             .unwrap()
             .set_unanswered_pings_for_test(3);
+        assert!(!peer.has_endpoint_mp_conn());
         assert_eq!(peer.select_conn().unwrap().get_conn_id(), tcp_id);
         assert_eq!(peer.select_flow_conn(key).unwrap().get_conn_id(), tcp_id);
+    }
+
+    #[cfg(feature = "mpquic")]
+    #[tokio::test]
+    async fn relay_datagram_never_rides_mpquic_conn_even_when_mpquic_is_preferred() {
+        let peer = new_peer();
+        let (tcp_tx, mut tcp_rx) = create_packet_recv_chan();
+        let (mp_tx, mut mp_rx) = create_packet_recv_chan();
+        let (_tcp_id, _tcp_server) =
+            add_typed_connection(&peer, tcp_tx, "tcp", Some(50_000)).await;
+        let (_mp_id, _mp_server) =
+            add_typed_connection(&peer, mp_tx, "mpquic_udp_punch", Some(1_000)).await;
+
+        let mut relay = ZCPacket::new_with_payload(b"mp-relay");
+        relay.fill_peer_manager_hdr(1, 2, PacketType::MpRelayDatagram as u8);
+        assert!(peer.try_send_msg(relay).await.unwrap().is_none());
+
+        let envelope = crate::foundation::time::timeout(
+            Duration::from_secs(1),
+            recv_packet_envelope_from_chan(&mut tcp_rx),
+        )
+        .await
+        .expect("relay datagram must arrive on native TCP carrier")
+        .unwrap();
+        let (packet, _) = envelope.into_parts();
+        assert_eq!(packet.payload(), b"mp-relay");
+        assert!(mp_rx.try_recv().is_err(), "relay datagram must never enter MPQUIC");
+
+        // When only an MPQUIC conn exists, try_send_msg returns the packet unsent
+        // so callers can fall back to a non-MPQUIC gateway or reject on p2p_only.
+        let mp_only_peer = new_peer();
+        let (only_mp_tx, _only_mp_rx) = create_packet_recv_chan();
+        let (_id, _srv) =
+            add_typed_connection(&mp_only_peer, only_mp_tx, "mpquic_udp_punch", Some(1_000)).await;
+        let mut relay2 = ZCPacket::new_with_payload(b"mp-relay-2");
+        relay2.fill_peer_manager_hdr(1, 2, PacketType::MpRelayDatagram as u8);
+        assert!(mp_only_peer.try_send_msg(relay2).await.unwrap().is_some());
     }
 }

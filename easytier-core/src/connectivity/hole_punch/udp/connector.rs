@@ -471,7 +471,7 @@ where
                     .as_ref()
                     .is_some_and(|peer_mgr| Self::peer_has_link_conn(peer_mgr, task_info.dst_peer_id))
             {
-                continue;
+                break;
             }
 
             let ret = punch_cone_to_cone(
@@ -555,7 +555,7 @@ where
                     .as_ref()
                     .is_some_and(|peer_mgr| Self::peer_has_link_conn(peer_mgr, task_info.dst_peer_id))
             {
-                continue;
+                break;
             }
 
             if self.try_cone_before_sym.load(Ordering::Relaxed) {
@@ -727,7 +727,7 @@ where
                     .as_ref()
                     .is_some_and(|peer_mgr| Self::peer_has_link_conn(peer_mgr, task_info.dst_peer_id))
             {
-                continue;
+                break;
             }
 
             if self.try_cone_before_sym.load(Ordering::Relaxed) {
@@ -827,9 +827,13 @@ where
                             MpPunchStepAction::FallbackLegacy => {
                                 // Peer declined MP on SendPunchPacketBothEasySym, which already
                                 // started its native 5 s spray on the server. Mark MP declined
-                                // and wait one backoff tick before calling native both_easy_sym
-                                // so we do not immediately collide with our own spray (`is_busy`).
+                                // and wait for that 5 s spray window to finish before calling
+                                // native both_easy_sym so we do not collide (`is_busy`).
                                 mp_declined = true;
+                                crate::foundation::time::sleep(
+                                    crate::foundation::time::Duration::from_millis(5000),
+                                )
+                                .await;
                                 continue;
                             }
                         }

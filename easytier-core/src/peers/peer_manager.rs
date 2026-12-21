@@ -3706,17 +3706,7 @@ pub(crate) async fn send_msg_internal(
         {
             return relay_peer_map.send_msg(msg, dst_peer_id, policy).await;
         }
-        #[cfg(feature = "mpquic")]
-        if direct_send_requires_non_mpquic {
-            if let Some(peer) = peers.get_peer_by_id(dst_peer_id)
-                && peer.has_live_non_mpquic_conns()
-            {
-                return peer.send_msg_excluding_mpquic(msg).await;
-            }
-        }
-        let msg = if !direct_send_requires_non_mpquic
-            && let Some(peer) = peers.get_peer_by_id(dst_peer_id)
-        {
+        let msg = if let Some(peer) = peers.get_peer_by_id(dst_peer_id) {
             match peer.try_send_msg(msg).await? {
                 None => return Ok(()),
                 Some(_) if p2p_only => {
