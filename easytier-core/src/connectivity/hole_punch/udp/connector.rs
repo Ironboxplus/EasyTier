@@ -770,12 +770,13 @@ mod tests {
                     UdpMpPathProvider,
                 },
                 stun::StunInfoProvider,
+                transport::ConnectedUdpSession,
             },
             foundation::task::ExternalTaskSignal,
             host::packet::host_packet_channel,
             peers::peer_manager::{PeerManagerCore, PortablePeerManagerConfig},
             proto::common::{NatType, PeerFeatureFlag, StunInfo},
-            socket::udp::{ConnectedUdpSession, UdpBindOptions, VirtualUdpSocket},
+            socket::udp::{UdpBindOptions, VirtualUdpSocket},
         };
 
         struct DummySocket(SocketAddr);
