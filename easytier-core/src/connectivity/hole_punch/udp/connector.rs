@@ -733,4 +733,387 @@ mod tests {
         assert!(first_clone.try_lock().is_err());
         assert!(second.try_lock().is_ok());
     }
+
+    #[cfg(feature = "mpquic")]
+    mod mp_regression_tests {
+        use std::{
+            io,
+            net::{IpAddr, Ipv6Addr, SocketAddr},
+            sync::{
+                Arc,
+                atomic::{AtomicBool, AtomicUsize, Ordering},
+            },
+            time::Duration,
+        };
+
+        use async_trait::async_trait;
+
+        use super::super::{
+            UdpHolePunchConnectorData, UdpHolePunchConnectorParts, UdpSymPunchLock,
+        };
+        use crate::{
+            config::{
+                CoreConfig, NetworkIdentity, NodeConfig, P2pPolicyFlags, PeerId,
+                peers::{HostRoutingPolicy, PeerRuntimeConfig},
+            },
+            connectivity::{
+                hole_punch::udp::{
+                    SelectPunchListener, SelectPunchListenerResponse, SendPunchPacketBothEasySym,
+                    SendPunchPacketBothEasySymResponse, SendPunchPacketCone,
+                    SendPunchPacketEasySym, SendPunchPacketHardSym, SendPunchPacketHardSymResponse,
+                    UdpHolePunchPeerSource, UdpHolePunchRuntime, UdpHolePunchSignalError,
+                    UdpHolePunchSignaling, UdpHolePunchTransportSink, UdpNatType, UdpPunchCandidate,
+                    UdpPunchListener, UdpPunchSocket, UdpPunchTaskInfo, UdpResolvedPublicAddr,
+                },
+                mp::mp_path::{
+                    CarrierKind, MpCandidateTable, MpPathProvider as _, PathLifecycleState,
+                    UdpMpPathProvider,
+                },
+                stun::StunInfoProvider,
+            },
+            foundation::task::ExternalTaskSignal,
+            host::packet::host_packet_channel,
+            peers::peer_manager::{PeerManagerCore, PortablePeerManagerConfig},
+            proto::common::{NatType, PeerFeatureFlag, StunInfo},
+            socket::udp::{ConnectedUdpSession, UdpBindOptions, VirtualUdpSocket},
+        };
+
+        struct DummySocket(SocketAddr);
+
+        #[async_trait]
+        impl VirtualUdpSocket for DummySocket {
+            fn local_addr(&self) -> io::Result<SocketAddr> {
+                Ok(self.0)
+            }
+
+            async fn send_to(&self, data: &[u8], _addr: SocketAddr) -> io::Result<usize> {
+                Ok(data.len())
+            }
+
+            async fn recv_from(&self, _buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+                std::future::pending().await
+            }
+        }
+
+        struct DummyRuntime;
+
+        #[async_trait]
+        impl UdpHolePunchRuntime for DummyRuntime {
+            type Socket = DummySocket;
+
+            async fn bind_udp(&self, _options: UdpBindOptions) -> anyhow::Result<Arc<Self::Socket>> {
+                Ok(Arc::new(DummySocket("127.0.0.1:40000".parse().unwrap())))
+            }
+
+            async fn resolve_udp_public_addr(
+                &self,
+                _socket: Arc<Self::Socket>,
+            ) -> anyhow::Result<UdpResolvedPublicAddr> {
+                Ok(UdpResolvedPublicAddr {
+                    mapped_addr: "203.0.113.10:40000".parse().unwrap(),
+                    port_mapping_lease: None,
+                })
+            }
+
+            async fn create_listener(
+                &self,
+                _prefer_port_mapping: bool,
+            ) -> anyhow::Result<UdpPunchListener<Self::Socket>> {
+                anyhow::bail!("unused in connector MP regression test")
+            }
+
+            async fn create_port_bound_listener(
+                &self,
+                _port: u16,
+            ) -> anyhow::Result<UdpPunchListener<Self::Socket>> {
+                anyhow::bail!("unused in connector MP regression test")
+            }
+
+            async fn connect_with_socket(
+                &self,
+                _socket: Arc<Self::Socket>,
+                _remote: SocketAddr,
+            ) -> anyhow::Result<UdpPunchSocket> {
+                anyhow::bail!("unused in connector MP regression test")
+            }
+        }
+
+        struct DummyStun;
+
+        #[async_trait]
+        impl StunInfoProvider for DummyStun {
+            fn get_stun_info(&self) -> StunInfo {
+                StunInfo {
+                    public_ip: vec!["203.0.113.10".into()],
+                    udp_nat_type: NatType::Symmetric as i32,
+                    ..Default::default()
+                }
+            }
+
+            async fn get_udp_port_mapping(&self, _port: u16) -> anyhow::Result<SocketAddr> {
+                Ok("203.0.113.10:40000".parse().unwrap())
+            }
+
+            async fn get_tcp_port_mapping(&self, _port: u16) -> anyhow::Result<SocketAddr> {
+                anyhow::bail!("unused")
+            }
+
+            fn update_stun_info(&self) {}
+        }
+
+        #[derive(Default)]
+        struct RecordingLegacySignaling {
+            select_calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl UdpHolePunchSignaling for RecordingLegacySignaling {
+            async fn select_punch_listener(
+                &self,
+                _dst_peer_id: PeerId,
+                _request: SelectPunchListener,
+            ) -> Result<SelectPunchListenerResponse, UdpHolePunchSignalError> {
+                self.select_calls.fetch_add(1, Ordering::Relaxed);
+                Err(UdpHolePunchSignalError::InvalidServiceKey)
+            }
+
+            async fn send_punch_packet_cone(
+                &self,
+                _dst_peer_id: PeerId,
+                _request: SendPunchPacketCone,
+            ) -> Result<(), UdpHolePunchSignalError> {
+                Ok(())
+            }
+
+            async fn send_punch_packet_hard_sym(
+                &self,
+                _dst_peer_id: PeerId,
+                _request: SendPunchPacketHardSym,
+            ) -> Result<SendPunchPacketHardSymResponse, UdpHolePunchSignalError> {
+                Err(UdpHolePunchSignalError::InvalidServiceKey)
+            }
+
+            async fn send_punch_packet_easy_sym(
+                &self,
+                _dst_peer_id: PeerId,
+                _request: SendPunchPacketEasySym,
+            ) -> Result<(), UdpHolePunchSignalError> {
+                Err(UdpHolePunchSignalError::InvalidServiceKey)
+            }
+
+            async fn send_punch_packet_both_easy_sym(
+                &self,
+                _dst_peer_id: PeerId,
+                _request: SendPunchPacketBothEasySym,
+            ) -> Result<SendPunchPacketBothEasySymResponse, UdpHolePunchSignalError> {
+                Err(UdpHolePunchSignalError::InvalidServiceKey)
+            }
+        }
+
+        struct DummyTransportSink;
+
+        #[async_trait]
+        impl UdpHolePunchTransportSink for DummyTransportSink {
+            async fn add_client_transport(
+                &self,
+                _connected: ConnectedUdpSession,
+                _requested_url: url::Url,
+            ) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            async fn add_server_transport(
+                &self,
+                _connected: ConnectedUdpSession,
+                _requested_url: url::Url,
+            ) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct TestMpPeerSource {
+            peer_mgr: Arc<PeerManagerCore>,
+            notify: Arc<ExternalTaskSignal>,
+        }
+
+        #[async_trait]
+        impl UdpHolePunchPeerSource for TestMpPeerSource {
+            fn local_peer_id(&self) -> PeerId {
+                self.peer_mgr.my_peer_id()
+            }
+
+            fn p2p_policy_flags(&self) -> P2pPolicyFlags {
+                self.peer_mgr.p2p_policy_flags()
+            }
+
+            async fn candidates(&self) -> Vec<UdpPunchCandidate> {
+                Vec::new()
+            }
+
+            fn p2p_demand_notify(&self) -> Arc<ExternalTaskSignal> {
+                self.notify.clone()
+            }
+
+            fn is_local_virtual_ip(&self, _ip: &IpAddr) -> bool {
+                false
+            }
+
+            async fn is_easytier_managed_ipv6(&self, _ip: &Ipv6Addr) -> bool {
+                false
+            }
+
+            fn as_mp_peer_manager(self: Arc<Self>) -> Option<Arc<PeerManagerCore>> {
+                Some(self.peer_mgr.clone())
+            }
+        }
+
+        fn test_mp_peer_manager() -> Arc<PeerManagerCore> {
+            let runtime = PeerRuntimeConfig {
+                core: CoreConfig {
+                    node: NodeConfig {
+                        peer_id: Some(1),
+                        network_name: "mp-punch-test".to_owned(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                network_identity: NetworkIdentity {
+                    network_name: "mp-punch-test".to_owned(),
+                    network_secret: Some("secret".to_owned()),
+                    network_secret_digest: None,
+                },
+                stun_info: StunInfo::default(),
+                feature_flags: PeerFeatureFlag::default(),
+                secure_mode: None,
+                host_routing: HostRoutingPolicy::default(),
+            };
+            let mut config = PortablePeerManagerConfig::new(runtime);
+            let mut mp = crate::config::mp::gen_default_mp_config();
+            mp.enabled = true;
+            mp.punch_attempts = 1;
+            config.snapshot.flags.mp = Some(mp);
+            let (tx, _rx) = host_packet_channel();
+            Arc::new(PeerManagerCore::new_portable_for_test(config, tx).unwrap())
+        }
+
+        fn build_connector(
+            peer_mgr: Arc<PeerManagerCore>,
+        ) -> (
+            Arc<
+                UdpHolePunchConnectorData<
+                    TestMpPeerSource,
+                    RecordingLegacySignaling,
+                    DummyTransportSink,
+                    DummyRuntime,
+                >,
+            >,
+            Arc<RecordingLegacySignaling>,
+        ) {
+            let signaling = Arc::new(RecordingLegacySignaling::default());
+            let peer_source = Arc::new(TestMpPeerSource {
+                peer_mgr,
+                notify: Arc::new(ExternalTaskSignal::new()),
+            });
+            let data = UdpHolePunchConnectorData::new(Arc::new(UdpHolePunchConnectorParts {
+                peer_source,
+                signaling: signaling.clone(),
+                transport_sink: Arc::new(DummyTransportSink),
+                runtime: Arc::new(DummyRuntime),
+                stun: Arc::new(DummyStun),
+                sym_punch_lock: UdpSymPunchLock::default(),
+                try_cone_before_sym: AtomicBool::new(true),
+            }));
+            (data, signaling)
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn mp_sym_to_cone_preflight_never_calls_legacy_cone_punch() {
+            let peer_mgr = test_mp_peer_manager();
+            let (data, signaling) = build_connector(peer_mgr.clone());
+            let task = UdpPunchTaskInfo {
+                dst_peer_id: 2,
+                dst_nat_type: UdpNatType::HardSymmetric(NatType::Symmetric),
+                my_nat_type: UdpNatType::HardSymmetric(NatType::Symmetric),
+                slot: 0,
+                mp: true,
+            };
+
+            let _ = tokio::time::timeout(Duration::from_secs(3), data.sym_to_cone(task)).await;
+            assert_eq!(
+                signaling.select_calls.load(Ordering::Relaxed),
+                0,
+                "MP sym_to_cone preflight must use MP cone punch, never legacy punch_cone_to_cone"
+            );
+            peer_mgr.clear_resources().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn mp_both_easy_sym_preflight_never_calls_legacy_cone_punch() {
+            let peer_mgr = test_mp_peer_manager();
+            let (data, signaling) = build_connector(peer_mgr.clone());
+            let task = UdpPunchTaskInfo {
+                dst_peer_id: 2,
+                dst_nat_type: UdpNatType::EasySymmetric(NatType::SymmetricEasyInc, true),
+                my_nat_type: UdpNatType::EasySymmetric(NatType::SymmetricEasyInc, true),
+                slot: 0,
+                mp: true,
+            };
+
+            let _ = tokio::time::timeout(Duration::from_secs(3), data.both_easy_sym(task)).await;
+            assert_eq!(
+                signaling.select_calls.load(Ordering::Relaxed),
+                0,
+                "MP both_easy_sym preflight must use MP cone punch, never legacy punch_cone_to_cone"
+            );
+            peer_mgr.clear_resources().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn mp_sym_to_cone_exits_when_direct_path_already_covers_target_wans() {
+            let peer_mgr = test_mp_peer_manager();
+            let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let remote = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let provider = UdpMpPathProvider::new(
+                CarrierKind::UdpDirect,
+                socket,
+                remote.local_addr().unwrap(),
+                None,
+            )
+            .unwrap();
+            let spec = provider.discover().await.unwrap().pop().unwrap();
+            let key = spec.key;
+            let mut candidates = MpCandidateTable::default();
+            candidates.upsert(spec, std::time::Instant::now());
+            candidates.set_state(&key, PathLifecycleState::AVAILABLE);
+            candidates
+                .get_mut(&key)
+                .unwrap()
+                .measurements
+                .observed_local_addr = Some("192.168.6.123:50000".parse().unwrap());
+            peer_mgr
+                .get_mp_session_manager()
+                .insert_test_candidates(2, candidates);
+
+            let (data, signaling) = build_connector(peer_mgr.clone());
+            let task = UdpPunchTaskInfo {
+                dst_peer_id: 2,
+                dst_nat_type: UdpNatType::HardSymmetric(NatType::Symmetric),
+                my_nat_type: UdpNatType::HardSymmetric(NatType::Symmetric),
+                slot: 0,
+                mp: true,
+            };
+
+            let res = tokio::time::timeout(Duration::from_secs(5), data.sym_to_cone(task)).await;
+            assert!(
+                res.is_ok(),
+                "in-flight MP sym_to_cone must stop once udp-direct already covers target WANs"
+            );
+            assert_eq!(
+                signaling.select_calls.load(Ordering::Relaxed),
+                0,
+                "covered MP sym_to_cone must not invoke legacy cone punch before stopping"
+            );
+            peer_mgr.clear_resources().await;
+        }
+    }
 }

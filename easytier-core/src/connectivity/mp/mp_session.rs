@@ -4397,7 +4397,7 @@ impl MpSessionManager {
     }
 
     #[cfg(test)]
-    fn insert_test_candidates(&self, peer_id: PeerId, table: MpCandidateTable) {
+    pub(crate) fn insert_test_candidates(&self, peer_id: PeerId, table: MpCandidateTable) {
         let entry = self.peer_entry(peer_id);
         *entry
             .candidates
