@@ -55,7 +55,10 @@ use crate::{
         hole_punch::policy::peer_runs_mp,
         mp::{
             mp_path::CarrierKind,
-            mp_session::{MpPunchInFlight, MpPunchProgress, next_mp_punch_slot},
+            mp_session::{
+                MpInFlightPunchAction, MpPunchInFlight, MpPunchProgress,
+                in_flight_mp_punch_action_at, next_mp_punch_slot,
+            },
             tcp_hole_punch_transport::{
                 FinishOutcome as MpTcpFinishOutcome, TcpPunchRole, attach_new_tunnel,
                 configured_mode_for_flags, finish as finish_mp_transport, negotiate_mode,
@@ -879,6 +882,8 @@ where
 struct TcpPunchTaskInfo {
     dst_peer_id: PeerId,
     slot: u32,
+    #[cfg(feature = "mpquic")]
+    mp: bool,
 }
 
 struct TcpHolePunchConnectorData<H, P>
@@ -922,11 +927,53 @@ where
         )
     }
 
-    async fn punch_as_initiator(self: Arc<Self>, dst_peer_id: PeerId) -> anyhow::Result<()> {
+    #[cfg(feature = "mpquic")]
+    async fn mp_in_flight_action(
+        &self,
+        peer_mgr: &PeerManagerCore,
+        peer_id: PeerId,
+    ) -> MpInFlightPunchAction {
+        let flags = peer_mgr.get_global_ctx().flags();
+        let mp = flags
+            .mp
+            .clone()
+            .unwrap_or_else(crate::config::mp::gen_default_mp_config);
+        let provider_enabled = mp.enabled
+            && mp
+                .providers
+                .iter()
+                .any(|provider| provider == "faketcp-punch");
+        let summary = peer_mgr
+            .get_mp_session_manager()
+            .punch_wan_summary(peer_id, CarrierKind::FakeTcpPunch)
+            .await;
+        in_flight_mp_punch_action_at(
+            provider_enabled,
+            &summary,
+            crate::config::mp::effective_mp_punch_attempts(&mp),
+            std::time::Instant::now(),
+        )
+    }
+
+    async fn punch_as_initiator(
+        self: Arc<Self>,
+        dst_peer_id: PeerId,
+        #[cfg(feature = "mpquic")] mp: bool,
+    ) -> anyhow::Result<()> {
         let mut backoff = BackOff::new(vec![1000, 1000, 4000, 8000]);
 
         loop {
             backoff.sleep_for_next_backoff().await;
+            #[cfg(feature = "mpquic")]
+            if mp
+                && let Some(peer_mgr) = self.peer_mgr.as_ref()
+            {
+                match self.mp_in_flight_action(peer_mgr, dst_peer_id).await {
+                    MpInFlightPunchAction::Stop => break,
+                    MpInFlightPunchAction::Wait => continue,
+                    MpInFlightPunchAction::Punch => {}
+                }
+            }
             if self.do_punch_as_initiator(dst_peer_id).await.is_ok() {
                 break;
             }
@@ -1134,26 +1181,26 @@ where
             routed_peers.insert(peer_id);
 
             #[cfg(feature = "mpquic")]
-            let slot = if let Some(peer_mgr) = self.peer_mgr.as_ref() {
+            let (slot, mp) = if let Some(peer_mgr) = self.peer_mgr.as_ref() {
                 let flags = peer_mgr.get_global_ctx().flags();
-                let mp = flags
+                let mp_cfg = flags
                     .mp
                     .clone()
                     .unwrap_or_else(crate::config::mp::gen_default_mp_config);
-                let faketcp_punch_provider_enabled = mp
+                let faketcp_punch_provider_enabled = mp_cfg
                     .providers
                     .iter()
                     .any(|provider| provider == "faketcp-punch");
-                if mp.enabled
+                if mp_cfg.enabled
                     && faketcp_punch_provider_enabled
                     && peer_runs_mp(candidate.feature_flag.as_ref())
                 {
-                    self.mp_punch_slot(peer_mgr, peer_id, &mp).await
+                    (self.mp_punch_slot(peer_mgr, peer_id, &mp_cfg).await, true)
                 } else {
-                    (!candidate.has_direct_connection).then_some(0)
+                    ((!candidate.has_direct_connection).then_some(0), false)
                 }
             } else {
-                (!candidate.has_direct_connection).then_some(0)
+                ((!candidate.has_direct_connection).then_some(0), false)
             };
             #[cfg(not(feature = "mpquic"))]
             let slot = (!candidate.has_direct_connection).then_some(0);
@@ -1201,6 +1248,8 @@ where
             peers_to_connect.push(TcpPunchTaskInfo {
                 dst_peer_id: peer_id,
                 slot,
+                #[cfg(feature = "mpquic")]
+                mp,
             });
         }
         #[cfg(feature = "mpquic")]
@@ -1253,7 +1302,12 @@ where
         tokio::spawn(async move {
             #[cfg(feature = "mpquic")]
             let _in_flight = in_flight;
-            data.punch_as_initiator(item.dst_peer_id).await
+            data.punch_as_initiator(
+                item.dst_peer_id,
+                #[cfg(feature = "mpquic")]
+                item.mp,
+            )
+            .await
         })
     }
 

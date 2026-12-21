@@ -78,6 +78,75 @@ impl UdpHolePunchBlacklist {
     }
 }
 
+#[cfg(feature = "mpquic")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MpConePreflightAction {
+    Done,
+    BlacklistAndStop,
+    ProceedToSym,
+    RetryAfterBackoff,
+    FallbackLegacy,
+}
+
+#[cfg(feature = "mpquic")]
+fn resolve_mp_cone_preflight(
+    outcome: Result<super::mp::MpUdpPunchOutcome, Error>,
+    has_link_conn: bool,
+) -> MpConePreflightAction {
+    match outcome {
+        Ok(super::mp::MpUdpPunchOutcome::Done) => MpConePreflightAction::Done,
+        Ok(super::mp::MpUdpPunchOutcome::InvalidServiceKey) => {
+            MpConePreflightAction::BlacklistAndStop
+        }
+        Ok(super::mp::MpUdpPunchOutcome::NoMatch) => MpConePreflightAction::ProceedToSym,
+        Ok(super::mp::MpUdpPunchOutcome::FallbackLegacy) => {
+            if has_link_conn {
+                MpConePreflightAction::RetryAfterBackoff
+            } else {
+                MpConePreflightAction::FallbackLegacy
+            }
+        }
+        Err(err) => {
+            tracing::info!(?err, "MP cone preflight hole punching failed");
+            MpConePreflightAction::RetryAfterBackoff
+        }
+    }
+}
+
+#[cfg(feature = "mpquic")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MpPunchStepAction {
+    Done,
+    BlacklistAndStop,
+    AdvanceRoundAndRetry,
+    RetryAfterBackoff,
+    FallbackLegacy,
+}
+
+#[cfg(feature = "mpquic")]
+fn resolve_mp_punch_outcome(
+    outcome: Result<super::mp::MpUdpPunchOutcome, Error>,
+    has_link_conn: bool,
+    context: &str,
+) -> MpPunchStepAction {
+    match outcome {
+        Ok(super::mp::MpUdpPunchOutcome::Done) => MpPunchStepAction::Done,
+        Ok(super::mp::MpUdpPunchOutcome::InvalidServiceKey) => MpPunchStepAction::BlacklistAndStop,
+        Ok(super::mp::MpUdpPunchOutcome::NoMatch) => MpPunchStepAction::AdvanceRoundAndRetry,
+        Ok(super::mp::MpUdpPunchOutcome::FallbackLegacy) => {
+            if has_link_conn {
+                MpPunchStepAction::RetryAfterBackoff
+            } else {
+                MpPunchStepAction::FallbackLegacy
+            }
+        }
+        Err(err) => {
+            tracing::info!(?err, "{context} hole punching failed");
+            MpPunchStepAction::RetryAfterBackoff
+        }
+    }
+}
+
 struct UdpHolePunchConnectorParts<P, S, T, R>
 where
     P: UdpHolePunchPeerSource + 'static,
@@ -171,6 +240,42 @@ where
             &summary,
             &mut progress,
             crate::config::mp::effective_mp_punch_attempts(mp),
+        )
+    }
+
+    #[cfg(feature = "mpquic")]
+    fn peer_has_link_conn(
+        peer_mgr: &crate::peers::peer_manager::PeerManagerCore,
+        peer_id: PeerId,
+    ) -> bool {
+        peer_mgr
+            .get_peer_map()
+            .get_peer_by_id(peer_id)
+            .is_some_and(|peer| peer.has_link_conn())
+    }
+
+    #[cfg(feature = "mpquic")]
+    async fn mp_in_flight_action(
+        &self,
+        peer_mgr: &crate::peers::peer_manager::PeerManagerCore,
+        peer_id: PeerId,
+    ) -> crate::connectivity::mp::mp_session::MpInFlightPunchAction {
+        let flags = peer_mgr.get_global_ctx().flags();
+        let mp = flags
+            .mp
+            .clone()
+            .unwrap_or_else(crate::config::mp::gen_default_mp_config);
+        let provider_enabled =
+            mp.enabled && mp.providers.iter().any(|provider| provider == "udp-punch");
+        let summary = peer_mgr
+            .get_mp_session_manager()
+            .punch_wan_summary(peer_id, crate::connectivity::mp::mp_path::CarrierKind::UdpPunch)
+            .await;
+        crate::connectivity::mp::mp_session::in_flight_mp_punch_action_at(
+            provider_enabled,
+            &summary,
+            crate::config::mp::effective_mp_punch_attempts(&mp),
+            std::time::Instant::now(),
         )
     }
 
@@ -268,26 +373,30 @@ where
             #[cfg(feature = "mpquic")]
             if task_info.mp {
                 if let Some(peer_mgr) = self.peer_mgr.as_ref() {
-                    match super::mp::punch_mp_cone_to_cone(
+                    match self.mp_in_flight_action(peer_mgr, task_info.dst_peer_id).await {
+                        crate::connectivity::mp::mp_session::MpInFlightPunchAction::Stop => break,
+                        crate::connectivity::mp::mp_session::MpInFlightPunchAction::Wait => {
+                            continue;
+                        }
+                        crate::connectivity::mp::mp_session::MpInFlightPunchAction::Punch => {}
+                    }
+                    let has_link_conn = Self::peer_has_link_conn(peer_mgr, task_info.dst_peer_id);
+                    let outcome = super::mp::punch_mp_cone_to_cone(
                         peer_mgr,
                         &self.runtime,
                         &self.stun,
                         task_info.dst_peer_id,
                     )
-                    .await
-                    {
-                        Ok(super::mp::MpUdpPunchOutcome::Done) => break,
-                        Ok(super::mp::MpUdpPunchOutcome::InvalidServiceKey) => {
+                    .await;
+                    match resolve_mp_punch_outcome(outcome, has_link_conn, "MP cone") {
+                        MpPunchStepAction::Done => break,
+                        MpPunchStepAction::BlacklistAndStop => {
                             self.blacklist.insert(task_info.dst_peer_id);
                             break;
                         }
-                        Ok(super::mp::MpUdpPunchOutcome::NoMatch) => continue,
-                        Ok(super::mp::MpUdpPunchOutcome::FallbackLegacy) => {}
-                        Err(err) => {
-                            tracing::info!(?err, "MP cone hole punching failed");
-                            backoff.rollback();
-                            continue;
-                        }
+                        MpPunchStepAction::AdvanceRoundAndRetry
+                        | MpPunchStepAction::RetryAfterBackoff => continue,
+                        MpPunchStepAction::FallbackLegacy => {}
                     }
                 }
             }
@@ -325,19 +434,65 @@ where
                 break;
             }
 
-            if self.try_cone_before_sym.load(Ordering::Relaxed) {
-                let ret = punch_cone_to_cone(
-                    self.runtime.clone(),
-                    self.signaling.clone(),
-                    task_info.dst_peer_id,
-                )
-                .await;
-                let ret = self.map_client_result(task_info.dst_peer_id, ret);
-                if self.handle_punch_result(ret, None, None).await {
-                    break;
+            #[cfg(feature = "mpquic")]
+            if task_info.mp {
+                if let Some(peer_mgr) = self.peer_mgr.as_ref() {
+                    match self.mp_in_flight_action(peer_mgr, task_info.dst_peer_id).await {
+                        crate::connectivity::mp::mp_session::MpInFlightPunchAction::Stop => break,
+                        crate::connectivity::mp::mp_session::MpInFlightPunchAction::Wait => {
+                            continue;
+                        }
+                        crate::connectivity::mp::mp_session::MpInFlightPunchAction::Punch => {}
+                    }
                 }
-                if self.should_skip_blacklisted(task_info.dst_peer_id) {
-                    break;
+            }
+
+            if self.try_cone_before_sym.load(Ordering::Relaxed) {
+                #[cfg(feature = "mpquic")]
+                let run_legacy_cone = if task_info.mp {
+                    if let Some(peer_mgr) = self.peer_mgr.as_ref() {
+                        let has_link_conn =
+                            Self::peer_has_link_conn(peer_mgr, task_info.dst_peer_id);
+                        let outcome = super::mp::punch_mp_cone_to_cone(
+                            peer_mgr,
+                            &self.runtime,
+                            &self.stun,
+                            task_info.dst_peer_id,
+                        )
+                        .await;
+                        match resolve_mp_cone_preflight(outcome, has_link_conn) {
+                            MpConePreflightAction::Done => break,
+                            MpConePreflightAction::BlacklistAndStop => {
+                                self.blacklist.insert(task_info.dst_peer_id);
+                                break;
+                            }
+                            MpConePreflightAction::ProceedToSym => false,
+                            MpConePreflightAction::RetryAfterBackoff => continue,
+                            MpConePreflightAction::FallbackLegacy => true,
+                        }
+                    } else {
+                        true
+                    }
+                } else {
+                    true
+                };
+                #[cfg(not(feature = "mpquic"))]
+                let run_legacy_cone = true;
+
+                if run_legacy_cone {
+                    let ret = punch_cone_to_cone(
+                        self.runtime.clone(),
+                        self.signaling.clone(),
+                        task_info.dst_peer_id,
+                    )
+                    .await;
+                    let ret = self.map_client_result(task_info.dst_peer_id, ret);
+                    if self.handle_punch_result(ret, None, None).await {
+                        break;
+                    }
+                    if self.should_skip_blacklisted(task_info.dst_peer_id) {
+                        break;
+                    }
                 }
             }
 
@@ -346,6 +501,8 @@ where
                 #[cfg(feature = "mpquic")]
                 if task_info.mp {
                     if let Some(peer_mgr) = self.peer_mgr.as_ref() {
+                        let has_link_conn =
+                            Self::peer_has_link_conn(peer_mgr, task_info.dst_peer_id);
                         let mut port_idx_u32 = port_idx as u32;
                         let mp_ret = super::mp::punch_mp_sym_to_cone(
                             peer_mgr,
@@ -358,23 +515,18 @@ where
                         )
                         .await;
                         port_idx = port_idx_u32 as usize;
-                        match mp_ret {
-                            Ok(super::mp::MpUdpPunchOutcome::Done) => break,
-                            Ok(super::mp::MpUdpPunchOutcome::InvalidServiceKey) => {
+                        match resolve_mp_punch_outcome(mp_ret, has_link_conn, "MP sym_to_cone") {
+                            MpPunchStepAction::Done => break,
+                            MpPunchStepAction::BlacklistAndStop => {
                                 self.blacklist.insert(task_info.dst_peer_id);
                                 break;
                             }
-                            Ok(super::mp::MpUdpPunchOutcome::NoMatch) => {
+                            MpPunchStepAction::AdvanceRoundAndRetry => {
                                 round += 1;
                                 continue;
                             }
-                            Ok(super::mp::MpUdpPunchOutcome::FallbackLegacy) => {}
-                            Err(err) => {
-                                tracing::info!(?err, "MP sym_to_cone hole punching failed");
-                                backoff.rollback();
-                                round = round.saturating_sub(1);
-                                continue;
-                            }
+                            MpPunchStepAction::RetryAfterBackoff => continue,
+                            MpPunchStepAction::FallbackLegacy => {}
                         }
                     }
                 }
@@ -412,19 +564,65 @@ where
                 break;
             }
 
-            if self.try_cone_before_sym.load(Ordering::Relaxed) {
-                let ret = punch_cone_to_cone(
-                    self.runtime.clone(),
-                    self.signaling.clone(),
-                    task_info.dst_peer_id,
-                )
-                .await;
-                let ret = self.map_client_result(task_info.dst_peer_id, ret);
-                if self.handle_punch_result(ret, None, None).await {
-                    break;
+            #[cfg(feature = "mpquic")]
+            if task_info.mp {
+                if let Some(peer_mgr) = self.peer_mgr.as_ref() {
+                    match self.mp_in_flight_action(peer_mgr, task_info.dst_peer_id).await {
+                        crate::connectivity::mp::mp_session::MpInFlightPunchAction::Stop => break,
+                        crate::connectivity::mp::mp_session::MpInFlightPunchAction::Wait => {
+                            continue;
+                        }
+                        crate::connectivity::mp::mp_session::MpInFlightPunchAction::Punch => {}
+                    }
                 }
-                if self.should_skip_blacklisted(task_info.dst_peer_id) {
-                    break;
+            }
+
+            if self.try_cone_before_sym.load(Ordering::Relaxed) {
+                #[cfg(feature = "mpquic")]
+                let run_legacy_cone = if task_info.mp {
+                    if let Some(peer_mgr) = self.peer_mgr.as_ref() {
+                        let has_link_conn =
+                            Self::peer_has_link_conn(peer_mgr, task_info.dst_peer_id);
+                        let outcome = super::mp::punch_mp_cone_to_cone(
+                            peer_mgr,
+                            &self.runtime,
+                            &self.stun,
+                            task_info.dst_peer_id,
+                        )
+                        .await;
+                        match resolve_mp_cone_preflight(outcome, has_link_conn) {
+                            MpConePreflightAction::Done => break,
+                            MpConePreflightAction::BlacklistAndStop => {
+                                self.blacklist.insert(task_info.dst_peer_id);
+                                break;
+                            }
+                            MpConePreflightAction::ProceedToSym => false,
+                            MpConePreflightAction::RetryAfterBackoff => continue,
+                            MpConePreflightAction::FallbackLegacy => true,
+                        }
+                    } else {
+                        true
+                    }
+                } else {
+                    true
+                };
+                #[cfg(not(feature = "mpquic"))]
+                let run_legacy_cone = true;
+
+                if run_legacy_cone {
+                    let ret = punch_cone_to_cone(
+                        self.runtime.clone(),
+                        self.signaling.clone(),
+                        task_info.dst_peer_id,
+                    )
+                    .await;
+                    let ret = self.map_client_result(task_info.dst_peer_id, ret);
+                    if self.handle_punch_result(ret, None, None).await {
+                        break;
+                    }
+                    if self.should_skip_blacklisted(task_info.dst_peer_id) {
+                        break;
+                    }
                 }
             }
 
@@ -434,7 +632,9 @@ where
                 #[cfg(feature = "mpquic")]
                 if task_info.mp {
                     if let Some(peer_mgr) = self.peer_mgr.as_ref() {
-                        match super::mp::punch_mp_both_easy_sym(
+                        let has_link_conn =
+                            Self::peer_has_link_conn(peer_mgr, task_info.dst_peer_id);
+                        let mp_ret = super::mp::punch_mp_both_easy_sym(
                             peer_mgr,
                             &self.runtime,
                             &self.stun,
@@ -442,20 +642,16 @@ where
                             task_info.my_nat_type,
                             task_info.dst_nat_type,
                         )
-                        .await
-                        {
-                            Ok(super::mp::MpUdpPunchOutcome::Done) => break,
-                            Ok(super::mp::MpUdpPunchOutcome::InvalidServiceKey) => {
+                        .await;
+                        match resolve_mp_punch_outcome(mp_ret, has_link_conn, "MP both_easy_sym") {
+                            MpPunchStepAction::Done => break,
+                            MpPunchStepAction::BlacklistAndStop => {
                                 self.blacklist.insert(task_info.dst_peer_id);
                                 break;
                             }
-                            Ok(super::mp::MpUdpPunchOutcome::NoMatch) => continue,
-                            Ok(super::mp::MpUdpPunchOutcome::FallbackLegacy) => {}
-                            Err(err) => {
-                                tracing::info!(?err, "MP both_easy_sym hole punching failed");
-                                backoff.rollback();
-                                continue;
-                            }
+                            MpPunchStepAction::AdvanceRoundAndRetry
+                            | MpPunchStepAction::RetryAfterBackoff => continue,
+                            MpPunchStepAction::FallbackLegacy => {}
                         }
                     }
                 }
@@ -1115,6 +1311,65 @@ mod tests {
                 "covered MP sym_to_cone must not invoke legacy cone punch before stopping"
             );
             peer_mgr.clear_resources().await;
+        }
+
+        #[test]
+        fn mp_preflight_and_step_outcomes_block_duplicate_legacy_fallback_and_busy_storm() {
+            use super::super::{
+                MpConePreflightAction, MpPunchStepAction, resolve_mp_cone_preflight,
+                resolve_mp_punch_outcome,
+            };
+            use crate::connectivity::hole_punch::udp::mp::MpUdpPunchOutcome;
+
+            assert_eq!(
+                resolve_mp_cone_preflight(Ok(MpUdpPunchOutcome::Done), true),
+                MpConePreflightAction::Done
+            );
+            assert_eq!(
+                resolve_mp_cone_preflight(Ok(MpUdpPunchOutcome::InvalidServiceKey), true),
+                MpConePreflightAction::BlacklistAndStop
+            );
+            assert_eq!(
+                resolve_mp_cone_preflight(Ok(MpUdpPunchOutcome::NoMatch), true),
+                MpConePreflightAction::ProceedToSym
+            );
+            assert_eq!(
+                resolve_mp_cone_preflight(Ok(MpUdpPunchOutcome::FallbackLegacy), true),
+                MpConePreflightAction::RetryAfterBackoff
+            );
+            assert_eq!(
+                resolve_mp_cone_preflight(Ok(MpUdpPunchOutcome::FallbackLegacy), false),
+                MpConePreflightAction::FallbackLegacy
+            );
+            assert_eq!(
+                resolve_mp_cone_preflight(Err(anyhow::anyhow!("rpc timeout")), true),
+                MpConePreflightAction::RetryAfterBackoff
+            );
+
+            assert_eq!(
+                resolve_mp_punch_outcome(Ok(MpUdpPunchOutcome::Done), true, "test"),
+                MpPunchStepAction::Done
+            );
+            assert_eq!(
+                resolve_mp_punch_outcome(Ok(MpUdpPunchOutcome::InvalidServiceKey), true, "test"),
+                MpPunchStepAction::BlacklistAndStop
+            );
+            assert_eq!(
+                resolve_mp_punch_outcome(Ok(MpUdpPunchOutcome::NoMatch), true, "test"),
+                MpPunchStepAction::AdvanceRoundAndRetry
+            );
+            assert_eq!(
+                resolve_mp_punch_outcome(Ok(MpUdpPunchOutcome::FallbackLegacy), true, "test"),
+                MpPunchStepAction::RetryAfterBackoff
+            );
+            assert_eq!(
+                resolve_mp_punch_outcome(Ok(MpUdpPunchOutcome::FallbackLegacy), false, "test"),
+                MpPunchStepAction::FallbackLegacy
+            );
+            assert_eq!(
+                resolve_mp_punch_outcome(Err(anyhow::anyhow!("sym punch lock is busy")), true, "test"),
+                MpPunchStepAction::RetryAfterBackoff
+            );
         }
     }
 }

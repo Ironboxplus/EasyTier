@@ -744,6 +744,39 @@ pub(crate) fn next_mp_punch_slot_at(
     Some(summary.live as u32)
 }
 
+/// What an already-running MP punch task should do before starting another
+/// retry attempt. Checked at the top of each retry iteration (never
+/// mid-handshake) so `MpPunchInFlight` still protects an active carrier handoff
+/// while allowing a task launched before `udp-direct` or a peer-initiated punch
+/// settled to exit once target WANs are covered or the provider is disabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MpInFlightPunchAction {
+    Stop,
+    Wait,
+    Punch,
+}
+
+pub(crate) fn in_flight_mp_punch_action_at(
+    provider_enabled: bool,
+    summary: &PunchWanSummary,
+    target: u32,
+    now: std::time::Instant,
+) -> MpInFlightPunchAction {
+    if !provider_enabled {
+        return MpInFlightPunchAction::Stop;
+    }
+    if summary.held_until.is_some_and(|until| now < until) {
+        return MpInFlightPunchAction::Stop;
+    }
+    if summary.wans.len() as u32 >= target {
+        return MpInFlightPunchAction::Stop;
+    }
+    if summary.unobserved > 0 {
+        return MpInFlightPunchAction::Wait;
+    }
+    MpInFlightPunchAction::Punch
+}
+
 /// What the last path selection of a session chose and set (see
 /// `MpSessionManager::select_active_paths`).
 #[derive(Debug, Clone)]
@@ -5912,6 +5945,53 @@ mod tests {
         assert_eq!(
             manager.punch_wan_summary(8, CarrierKind::UdpPunch).await,
             PunchWanSummary::default()
+        );
+    }
+
+    #[test]
+    fn in_flight_mp_punch_action_stops_when_covered_or_disabled_and_waits_for_observed_addr() {
+        let now = std::time::Instant::now();
+        let empty = PunchWanSummary::default();
+        assert_eq!(
+            in_flight_mp_punch_action_at(true, &empty, 1, now),
+            MpInFlightPunchAction::Punch
+        );
+        assert_eq!(
+            in_flight_mp_punch_action_at(false, &empty, 1, now),
+            MpInFlightPunchAction::Stop
+        );
+
+        let held = PunchWanSummary {
+            held_until: Some(now + Duration::from_secs(30)),
+            ..PunchWanSummary::default()
+        };
+        assert_eq!(
+            in_flight_mp_punch_action_at(true, &held, 1, now),
+            MpInFlightPunchAction::Stop
+        );
+
+        let unobserved = PunchWanSummary {
+            live: 1,
+            unobserved: 1,
+            ..PunchWanSummary::default()
+        };
+        assert_eq!(
+            in_flight_mp_punch_action_at(true, &unobserved, 1, now),
+            MpInFlightPunchAction::Wait
+        );
+
+        let mut covered = PunchWanSummary {
+            live: 1,
+            ..PunchWanSummary::default()
+        };
+        covered.wans.insert("192.168.6.123".parse().unwrap());
+        assert_eq!(
+            in_flight_mp_punch_action_at(true, &covered, 1, now),
+            MpInFlightPunchAction::Stop
+        );
+        assert_eq!(
+            in_flight_mp_punch_action_at(true, &covered, 2, now),
+            MpInFlightPunchAction::Punch
         );
     }
 
