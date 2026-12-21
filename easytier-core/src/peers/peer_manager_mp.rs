@@ -148,8 +148,11 @@ fn resolve_per_device_ceilings(
     per_device
 }
 
-fn reapply_egress_ceiling(context: &CorePeerContext, snapshot: Option<&EgressInventorySnapshot>) {
-    let flags = context.flags();
+fn reapply_egress_ceiling(
+    context: &CorePeerContext,
+    flags: &crate::proto::common::Flags,
+    snapshot: Option<&EgressInventorySnapshot>,
+) {
     let global_ceiling = flags.egress_wire_limit_bps.map(WireBitrate);
     let per_device = match (flags.mp.as_ref(), snapshot) {
         (Some(mp), Some(snapshot)) if !mp.egress_limits.is_empty() => {
@@ -423,7 +426,7 @@ impl PeerManagerCore {
         let context = self.context.clone();
         self.tasks.lock().await.spawn(async move {
             let initial = inventory.snapshot();
-            reapply_egress_ceiling(&context, Some(&initial));
+            reapply_egress_ceiling(&context, &context.flags(), Some(&initial));
             let _ = manager.reconcile_egress_bindings(&initial).await;
             loop {
                 match event_receiver.recv().await {
@@ -433,12 +436,13 @@ impl PeerManagerCore {
                             &snapshot,
                             diff.changed.iter().chain(diff.removed.iter()).cloned(),
                         );
-                        reapply_egress_ceiling(&context, Some(&snapshot));
+                        let flags = context.flags();
+                        reapply_egress_ceiling(&context, &flags, Some(&snapshot));
                         let retired = manager
                             .reconcile_egress_bindings(&snapshot)
                             .await
                             .unwrap_or(0);
-                        let mp_enabled = context.flags().mp.as_ref().is_some_and(|m| m.enabled);
+                        let mp_enabled = flags.mp.as_ref().is_some_and(|m| m.enabled);
                         if mp_enabled
                             && (retired > 0 || !diff.changed.is_empty() || !diff.removed.is_empty())
                         {
@@ -451,7 +455,7 @@ impl PeerManagerCore {
                     ) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         let snapshot = inventory.snapshot();
-                        reapply_egress_ceiling(&context, Some(&snapshot));
+                        reapply_egress_ceiling(&context, &context.flags(), Some(&snapshot));
                         let _ = manager.reconcile_egress_bindings(&snapshot).await;
                         event_receiver = event_receiver.resubscribe();
                     }
@@ -531,7 +535,7 @@ impl PeerManagerCore {
                 let desired_ceiling = (flags.egress_wire_limit_bps, config.egress_limits.clone());
                 if applied_static_limit.as_ref() != Some(&desired_ceiling) {
                     let snapshot = context.get_egress_inventory().map(|inv| inv.snapshot());
-                    reapply_egress_ceiling(&context, snapshot.as_ref());
+                    reapply_egress_ceiling(&context, &flags, snapshot.as_deref());
                     applied_static_limit = Some(desired_ceiling);
                 }
                 if applied.as_ref() != Some(&config) {
