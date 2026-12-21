@@ -923,7 +923,7 @@ mod tests {
         }
 
         fn info(&self) -> Option<crate::proto::common::TunnelInfo> {
-            let mut info = self.inner.info()?;
+            let mut info = self.inner.info().unwrap_or_default();
             info.tunnel_type = self.tunnel_type.clone();
             Some(info)
         }

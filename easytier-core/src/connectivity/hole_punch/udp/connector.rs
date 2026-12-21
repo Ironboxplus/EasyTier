@@ -431,7 +431,7 @@ where
             #[cfg(feature = "mpquic")]
             if task_info.mp && !mp_declined {
                 if let Some(peer_mgr) = self.peer_mgr.as_ref() {
-                    let keep_going = if attempt == 0 {
+                    let keep_going = if attempt < 3 {
                         self.mp_udp_punch_provider_active_and_unheld(peer_mgr, task_info.dst_peer_id)
                             .await
                     } else {

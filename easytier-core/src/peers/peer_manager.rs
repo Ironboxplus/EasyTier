@@ -1096,7 +1096,7 @@ impl PeerManagerCore {
         );
         let recent_traffic = RecentTrafficTracker::new(my_peer_id);
         #[cfg(feature = "mpquic")]
-        let mp = super::peer_manager_mp::MpPeerManagerState::new(&core_context);
+        let mp = super::peer_manager_mp::MpPeerManagerState::new(my_peer_id, &core_context);
         let peer_connection_admission = PeerConnectionAdmission::new(
             my_peer_id,
             context.clone(),

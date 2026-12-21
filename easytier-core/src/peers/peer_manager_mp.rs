@@ -52,16 +52,17 @@ pub(super) struct MpPeerManagerState {
 }
 
 impl MpPeerManagerState {
-    pub(super) fn new(context: &Arc<CorePeerContext>) -> Self {
-        let mp_config = context
-            .flags()
+    pub(super) fn new(my_peer_id: PeerId, context: &Arc<CorePeerContext>) -> Self {
+        let flags = context.flags();
+        let mp_config = flags
             .mp
             .clone()
             .unwrap_or_else(gen_default_mp_config);
-        let mp_session_manager = Arc::new(MpSessionManager::new_with_config(
-            mp_config,
-            context.egress_quality_manager().clone(),
-        ));
+        let mp_session_manager = Arc::new(
+            MpSessionManager::new_with_config(mp_config, context.egress_quality_manager().clone())
+                .with_local_peer_id(my_peer_id)
+                .with_reflector_socket_mark(flags.socket_mark),
+        );
         let (mp_relay_transport, mp_relay_outbound_rx) = RelayNextHopTransport::new();
         let (mp_relay_tunnel_tx, mp_relay_tunnel_rx) = mpsc::channel(32);
         Self {
@@ -115,16 +116,50 @@ pub(super) fn classify_mp_dataplane_tag(
                 || t == PacketType::QuicSrc as u8
                 || t == PacketType::QuicDst as u8 =>
             {
-                let flow = crate::tunnel::mp_dataplane::inner_flow_hash(msg.payload());
-                (crate::tunnel::mp_dataplane::TrafficClass::Proxy.tag(), flow)
+                // Wrapped KCP/QUIC proxy payloads are opaque transport frames,
+                // never inner IP packets; keep them on stream bucket 0 so a
+                // random 0x6x first byte is never misparsed as IPv6 and sprayed
+                // across 64 reliable streams.
+                (crate::tunnel::mp_dataplane::TrafficClass::Proxy.tag(), 0)
             }
             _ => (crate::tunnel::mp_dataplane::TrafficClass::EtControl.tag(), 0),
         };
         msg.set_mp_dataplane_tag(Some((tag, inner_flow)));
-    } else {
+    } else if packet_type == PacketType::Data as u8 && mp_session_manager.sqm_enabled_hint() {
         let inner_flow = crate::tunnel::mp_dataplane::inner_flow_hash(msg.payload());
         msg.set_mp_dataplane_tag(Some((0, inner_flow)));
     }
+}
+
+fn resolve_per_device_ceilings(
+    limits: &[crate::proto::common::MpEgressLimit],
+    snapshot: &EgressInventorySnapshot,
+) -> std::collections::HashMap<EgressStableId, WireBitrate> {
+    let mut per_device = std::collections::HashMap::new();
+    for limit in limits {
+        if let Some(interface) = snapshot
+            .interfaces
+            .values()
+            .find(|interface| interface.platform_name == limit.egress_device)
+        {
+            per_device.insert(interface.id.clone(), WireBitrate(limit.limit_bps));
+        }
+    }
+    per_device
+}
+
+fn reapply_egress_ceiling(context: &CorePeerContext, snapshot: Option<&EgressInventorySnapshot>) {
+    let flags = context.flags();
+    let global_ceiling = flags.egress_wire_limit_bps.map(WireBitrate);
+    let per_device = match (flags.mp.as_ref(), snapshot) {
+        (Some(mp), Some(snapshot)) if !mp.egress_limits.is_empty() => {
+            resolve_per_device_ceilings(&mp.egress_limits, snapshot)
+        }
+        _ => std::collections::HashMap::new(),
+    };
+    context
+        .egress_quality_manager()
+        .set_static_ceiling(global_ceiling, per_device);
 }
 
 impl PeerManagerCore {
@@ -388,6 +423,7 @@ impl PeerManagerCore {
         let context = self.context.clone();
         self.tasks.lock().await.spawn(async move {
             let initial = inventory.snapshot();
+            reapply_egress_ceiling(&context, Some(&initial));
             let _ = manager.reconcile_egress_bindings(&initial).await;
             loop {
                 match event_receiver.recv().await {
@@ -397,6 +433,7 @@ impl PeerManagerCore {
                             &snapshot,
                             diff.changed.iter().chain(diff.removed.iter()).cloned(),
                         );
+                        reapply_egress_ceiling(&context, Some(&snapshot));
                         let retired = manager
                             .reconcile_egress_bindings(&snapshot)
                             .await
@@ -414,6 +451,7 @@ impl PeerManagerCore {
                     ) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         let snapshot = inventory.snapshot();
+                        reapply_egress_ceiling(&context, Some(&snapshot));
                         let _ = manager.reconcile_egress_bindings(&snapshot).await;
                         event_receiver = event_receiver.resubscribe();
                     }
@@ -447,15 +485,25 @@ impl PeerManagerCore {
         let peer_manager_weak = Arc::downgrade(self);
         self.tasks.lock().await.spawn(async move {
             let mut applied = None;
-            let mut applied_static_limit = None;
+            let mut applied_static_limit: Option<(
+                Option<u64>,
+                Vec<crate::proto::common::MpEgressLimit>,
+            )> = None;
             loop {
                 let Some(peer_manager) = peer_manager_weak.upgrade() else {
                     break;
                 };
                 {
                     let peer_map = peer_manager.get_peer_map();
-                    let known_peers: HashSet<PeerId> =
+                    let mut known_peers: HashSet<PeerId> =
                         peer_map.list_peers().into_iter().collect();
+                    known_peers.extend(
+                        manager
+                            .active_sessions()
+                            .await
+                            .into_iter()
+                            .map(|(peer_id, _)| peer_id),
+                    );
                     for peer_id in &known_peers {
                         let info = peer_map.get_route_peer_info(*peer_id).await;
                         match info.as_ref().and_then(|info| info.mp_max_rx_bps) {
@@ -479,14 +527,13 @@ impl PeerManagerCore {
                     remote_caps_cache.retain(|peer_id, _| known_peers.contains(peer_id));
                 }
                 let flags = context.flags();
-                if applied_static_limit != flags.egress_wire_limit_bps {
-                    context.egress_quality_manager().set_static_ceiling(
-                        flags.egress_wire_limit_bps.map(WireBitrate),
-                        std::collections::HashMap::new(),
-                    );
-                    applied_static_limit = flags.egress_wire_limit_bps;
-                }
                 let config = flags.mp.clone().unwrap_or_else(gen_default_mp_config);
+                let desired_ceiling = (flags.egress_wire_limit_bps, config.egress_limits.clone());
+                if applied_static_limit.as_ref() != Some(&desired_ceiling) {
+                    let snapshot = context.get_egress_inventory().map(|inv| inv.snapshot());
+                    reapply_egress_ceiling(&context, snapshot.as_ref());
+                    applied_static_limit = Some(desired_ceiling);
+                }
                 if applied.as_ref() != Some(&config) {
                     match manager.set_config(config.clone()).await {
                         Ok(()) => {
@@ -1003,5 +1050,92 @@ impl PeerManagerCore {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::egress::{
+        egress_inventory::{EgressInterfaceSnapshot, EgressKind, OperState, WatchMode},
+        egress_quality::{EgressQualityConfig, EgressQualityManager},
+    };
+    use crate::proto::common::{MpDataPlaneConfig, MpEgressLimit};
+
+    #[test]
+    fn resolve_per_device_ceilings_matches_by_platform_name_and_skips_unknown_names() {
+        let iface = |ifindex: u32, name: &str| EgressInterfaceSnapshot {
+            id: EgressStableId::Linux {
+                netns_inode: 1,
+                ifindex,
+            },
+            revision: 1,
+            generation: 1,
+            platform_name: name.to_string(),
+            display_name: name.to_string(),
+            aliases: vec![name.to_string()],
+            hardware_address: None,
+            runtime_ifindex: ifindex,
+            kind: EgressKind::Physical,
+            oper_state: OperState::Up,
+            addresses: Vec::new(),
+            mtu: Some(1500),
+            transmit_speed_bps: None,
+            receive_speed_bps: None,
+            is_eligible: true,
+            exclusion_reasons: Vec::new(),
+            watch_mode: WatchMode::OneShot,
+        };
+        let a1 = iface(1, "a1");
+        let a2 = iface(2, "a2");
+        let mut interfaces = std::collections::BTreeMap::new();
+        interfaces.insert(a1.id.clone(), a1.clone());
+        interfaces.insert(a2.id.clone(), a2.clone());
+        let snapshot = EgressInventorySnapshot {
+            revision: 1,
+            observed_at_unix_ms: 0,
+            interfaces,
+        };
+        let limits = vec![
+            MpEgressLimit {
+                egress_device: "a1".to_string(),
+                limit_bps: 10_000_000,
+            },
+            MpEgressLimit {
+                egress_device: "missing0".to_string(),
+                limit_bps: 5_000_000,
+            },
+        ];
+        let resolved = resolve_per_device_ceilings(&limits, &snapshot);
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved.get(&a1.id), Some(&WireBitrate(10_000_000)));
+        assert_eq!(resolved.get(&a2.id), None);
+    }
+
+    #[test]
+    fn classify_mp_dataplane_tag_keeps_wrapped_proxy_packets_on_stream_bucket_zero() {
+        let mut mp = gen_default_mp_config();
+        mp.enabled = true;
+        mp.data_plane = Some(MpDataPlaneConfig {
+            enabled: true,
+            ..Default::default()
+        });
+        let manager = MpSessionManager::new_with_config(
+            mp,
+            EgressQualityManager::new(EgressQualityConfig::default()),
+        );
+
+        // First byte 0x60 + 64 bytes would be misparsed as IPv6 if fed to `inner_flow_hash`,
+        // spraying wrapped QUIC proxy frames across 64 reliable streams.
+        let mut payload = vec![0x60u8; 64];
+        payload[8] = 0x12;
+        payload[24] = 0x34;
+        let mut packet = ZCPacket::new_with_payload(&payload);
+        packet.fill_peer_manager_hdr(1, 2, PacketType::QuicSrc as u8);
+        classify_mp_dataplane_tag(&manager, &mut packet);
+        assert_eq!(
+            packet.mp_dataplane_tag(),
+            Some((crate::tunnel::mp_dataplane::TrafficClass::Proxy.tag(), 0))
+        );
     }
 }
