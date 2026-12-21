@@ -336,7 +336,9 @@ jobs:
         working-directory: et
         run: |
           pnpm -r install
-          pnpm -r --workspace-concurrency=1 build
+          pnpm -C easytier-web/frontend-lib build
+          pnpm -C tauri-plugin-vpnservice build
+          pnpm -C easytier-gui build
       - name: Build APK
         working-directory: et/easytier-gui
         run: pnpm tauri android build --ci --apk --target ${{ matrix.tauri_target }} --split-per-abi
